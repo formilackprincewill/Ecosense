@@ -1,38 +1,46 @@
-
 class UserProfile {
-  final String userId; // Firebase UID
+  final String userId;
   final String name;
   final String email;
   final int points;
-  final String? photoUrl; // If used
-  // Add other fields like createdAt, badges if needed for Home Dashboard display
+  final String? photoUrl;
+  final DateTime? createdAt;
 
-  UserProfile({
+  const UserProfile({
     required this.userId,
     required this.name,
     required this.email,
     required this.points,
     this.photoUrl,
+    this.createdAt,
   });
 
-  /// Factory constructor to create a UserProfile from a JSON Map
   factory UserProfile.fromJson(Map<String, dynamic> data) {
     return UserProfile(
-      userId: data['id'] ?? data['userId'] ?? '', 
-      name: data['name'] ?? data['display_name'] ?? 'Anonymous',
-      email: data['email'] ?? 'No Email',
-      points: data['points'] ?? 0,
-      photoUrl: data['photoUrl'] ?? data['avatar_url'], 
+      userId: (data['id'] ?? data['userId'] ?? '').toString(),
+      name: (data['display_name'] ?? data['name'] ?? 'Anonymous').toString(),
+      email: (data['email'] ?? 'No Email').toString(),
+      points: (data['points'] as num?)?.toInt() ?? 0,
+      photoUrl: (data['avatar_url'] ?? data['photoUrl'])?.toString(),
+      createdAt: data['created_at'] != null
+          ? DateTime.tryParse(data['created_at'].toString())
+          : null,
     );
   }
 
-    /// Creates a copy of this UserProfile but with the given fields replaced with the new values.
+  String get initials {
+    final parts = name.trim().split(RegExp(r'\s+'));
+    if (parts.isEmpty || parts.first.isEmpty) return '?';
+    if (parts.length == 1) return parts.first[0].toUpperCase();
+    return '${parts.first[0]}${parts.last[0]}'.toUpperCase();
+  }
+
   UserProfile copyWith({
     String? name,
     String? email,
     int? points,
     String? photoUrl,
-    // Add other fields
+    DateTime? createdAt,
   }) {
     return UserProfile(
       userId: userId,
@@ -40,7 +48,30 @@ class UserProfile {
       email: email ?? this.email,
       points: points ?? this.points,
       photoUrl: photoUrl ?? this.photoUrl,
-      // Copy other fields
+      createdAt: createdAt ?? this.createdAt,
+    );
+  }
+}
+
+class UserStats {
+  final int rank;
+  final int totalUsers;
+  final int points;
+  final int contributionCount;
+
+  const UserStats({
+    required this.rank,
+    required this.totalUsers,
+    required this.points,
+    required this.contributionCount,
+  });
+
+  factory UserStats.fromJson(Map<String, dynamic> json) {
+    return UserStats(
+      rank: (json['rank'] as num?)?.toInt() ?? 0,
+      totalUsers: (json['total_users'] as num?)?.toInt() ?? 0,
+      points: (json['points'] as num?)?.toInt() ?? 0,
+      contributionCount: (json['contribution_count'] as num?)?.toInt() ?? 0,
     );
   }
 }

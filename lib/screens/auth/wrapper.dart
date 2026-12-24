@@ -1,42 +1,69 @@
-// lib/screens/auth_wrapper.dart
 import 'package:ecosense/providers/auth_provider.dart';
 import 'package:ecosense/screens/auth/login.dart';
 import 'package:ecosense/screens/nav_wrapper.dart';
+import 'package:ecosense/screens/onboarding.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
-class AuthWrapper extends StatelessWidget {
+class AuthWrapper extends StatefulWidget {
   const AuthWrapper({super.key});
 
   @override
+  State<AuthWrapper> createState() => _AuthWrapperState();
+}
+
+class _AuthWrapperState extends State<AuthWrapper> {
+  bool? _hasSeenOnboarding;
+
+  @override
+  void initState() {
+    super.initState();
+    _checkOnboarding();
+  }
+
+  Future<void> _checkOnboarding() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final seen = prefs.getBool(OnboardingScreen.seenKey) ?? false;
+      if (mounted) {
+        setState(() => _hasSeenOnboarding = seen);
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() => _hasSeenOnboarding = true);
+      }
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final authProvider = context.watch<AuthProvider>(); // u could also use provider.of(context)
+    final authProvider = context.watch<AuthProvider>();
+
+    if (_hasSeenOnboarding == null) {
+      return const Scaffold(
+        body: Center(child: CircularProgressIndicator()),
+      );
+    }
 
     return StreamBuilder<AuthState>(
       stream: authProvider.authStateChanges,
       builder: (context, snapshot) {
-        // Check connection state
-        if (snapshot.connectionState == ConnectionState.waiting) {
-          return const Scaffold(
-            body: Center(child: CircularProgressIndicator()),
+        final session =
+            snapshot.data?.session ?? Supabase.instance.client.auth.currentSession;
+
+        if (session != null) {
+          return const NavWrapper();
+        }
+
+        if (_hasSeenOnboarding == false) {
+          return OnboardingScreen(
+            onCompleted: () => setState(() => _hasSeenOnboarding = true),
           );
         }
 
-        final session = snapshot.data?.session;
-
-        // Check if user is logged in
-        if (session != null) {
-          return const NavWrapper(); 
-        } else {
-          // User is not logged in
-          // Decide whether to show Onboarding or Login
-          // A simple approach: Show Onboarding if it's the first time (needs local storage check)
-          // For now, let's direct to Login. You can add logic to show Onboarding first.
-          // Example: Use shared_preferences to check if onboarding was completed.
-          // For simplicity, we'll navigate to login. You can modify this logic.
-          return const SignInPage(); // Or Navigator.pushNamed(context, '/onboarding');
-        }
+        return const SignInPage();
       },
     );
   }

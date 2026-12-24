@@ -1,7 +1,8 @@
-// lib/screens/leaderboard_screen.dart
 import 'package:ecosense/models/user.dart';
+import 'package:ecosense/providers/auth_provider.dart';
 import 'package:ecosense/services/data_service.dart';
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
 
 class LeaderboardScreen extends StatefulWidget {
   const LeaderboardScreen({super.key});
@@ -12,21 +13,19 @@ class LeaderboardScreen extends StatefulWidget {
 
 class _LeaderboardScreenState extends State<LeaderboardScreen>
     with SingleTickerProviderStateMixin {
-  // For TabController
-  late TabController _tabController;
-  List<UserProfile> _leaderboardData = [];
+  late final TabController _tabController;
+  final DataService _dataService = DataService();
+
+  List<UserProfile> _allTimeUsers = [];
+  List<UserProfile> _weeklyUsers = [];
   bool _isLoading = true;
   String _errorMessage = '';
-  final int _topLimit = 50; // Fetch top 50 users
 
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(
-      length: 3,
-      vsync: this,
-    ); // 3 tabs: Global, Local, Friends
-    _loadLeaderboard(); // Load global leaderboard by default
+    _tabController = TabController(length: 2, vsync: this);
+    _loadLeaderboards();
   }
 
   @override
@@ -35,209 +34,341 @@ class _LeaderboardScreenState extends State<LeaderboardScreen>
     super.dispose();
   }
 
-  /// Loads the leaderboard data based on the currently selected tab.
-  /// For now, we'll only implement Global.
-  Future<void> _loadLeaderboard() async {
+  Future<void> _loadLeaderboards() async {
     setState(() {
       _isLoading = true;
       _errorMessage = '';
-      _leaderboardData.clear();
     });
 
     try {
-      // In a real app, you'd determine which tab is selected and call the appropriate method
-      // For simplicity, we'll fetch the global leaderboard.
-      // You can extend this later for Local (based on user's location) and Friends (based on user's friend list).
-      List<UserProfile> users = await DataService().fetchLeaderboard(
-        limit: _topLimit,
-      );
-
+      final results = await Future.wait([
+        _dataService.fetchLeaderboard(limit: 50),
+        _dataService.fetchRecentLeaderboard(days: 7, limit: 50),
+      ]);
+      if (!mounted) return;
       setState(() {
-        _leaderboardData = users;
+        _allTimeUsers = results[0];
+        _weeklyUsers = results[1];
         _isLoading = false;
       });
-    } catch (e) {
+    } catch (_) {
+      if (!mounted) return;
       setState(() {
         _isLoading = false;
-        _errorMessage = 'Failed to load leaderboard. Please try again.';
+        _errorMessage = 'Failed to load leaderboard. Pull to retry.';
       });
     }
   }
 
-  /// Refreshes the leaderboard data.
-  Future<void> _refreshLeaderboard() async {
-    await _loadLeaderboard();
-  }
-
   @override
   Widget build(BuildContext context) {
+    final currentUserId = context.watch<AuthProvider>().user?.id;
+
     return Scaffold(
-      backgroundColor: Color(0xFFF9FBF9),
       appBar: AppBar(
-        title: const Text(
-          'Leaderboard',
-          style: TextStyle(
-            fontSize: 18,
-            fontWeight: FontWeight.bold,
-            color: Color(0xFF101910),
-          ),
-        ),
-        backgroundColor: Colors.transparent,
-        leading: IconButton(
-          icon: const Icon(Icons.arrow_back_ios_new, color: Color(0xFF101910)),
-          onPressed: () => Navigator.of(context).pop(),
-        ),
+        title: const Text('Leaderboard'),
         actions: [
           IconButton(
-            icon: const Icon(Icons.refresh, color: Color(0xFF101910)),
-            onPressed: _refreshLeaderboard,
+            icon: const Icon(Icons.refresh_rounded),
+            tooltip: 'Refresh',
+            onPressed: _loadLeaderboards,
           ),
         ],
+        bottom: TabBar(
+          controller: _tabController,
+          tabs: const [
+            Tab(text: 'All-Time'),
+            Tab(text: 'Last 7 Days'),
+          ],
+        ),
       ),
-      body: Column(
-        children: [
-          SizedBox(
-            height: 20,
-            child: Container(
-              padding: EdgeInsets.symmetric(horizontal: 16),
-              decoration: BoxDecoration(
-                border: Border(
-                  bottom: BorderSide(color: Color.fromARGB(43, 16, 25, 16), width: 1),
+      body: _isLoading
+          ? const Center(child: CircularProgressIndicator())
+          : _errorMessage.isNotEmpty
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          _errorMessage,
+                          style: TextStyle(
+                            color: Theme.of(context).colorScheme.error,
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        FilledButton(
+                          onPressed: _loadLeaderboards,
+                          child: const Text('Retry'),
+                        ),
+                      ],
+                    ),
+                  ),
+                )
+              : TabBarView(
+                  controller: _tabController,
+                  children: [
+                    _buildBoardList(_allTimeUsers, currentUserId),
+                    _buildBoardList(_weeklyUsers, currentUserId),
+                  ],
+                ),
+    );
+  }
+
+  /// Computes standard competition ranks (1, 2, 2, 4...) matching PostgreSQL RANK().
+  List<int> _computeCompetitionRanks(List<UserProfile> users) {
+    final ranks = <int>[];
+    for (int i = 0; i < users.length; i++) {
+      if (i > 0 && users[i].points == users[i - 1].points) {
+        ranks.add(ranks[i - 1]);
+      } else {
+        ranks.add(i + 1);
+      }
+    }
+    return ranks;
+  }
+
+  Widget _buildBoardList(List<UserProfile> users, String? currentUserId) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+
+    if (users.isEmpty) {
+      return RefreshIndicator(
+        onRefresh: _loadLeaderboards,
+        child: ListView(
+          children: [
+            const SizedBox(height: 120),
+            Icon(
+              Icons.emoji_events_outlined,
+              size: 56,
+              color: colors.onSurfaceVariant,
+            ),
+            const SizedBox(height: 12),
+            const Center(
+              child: Text(
+                'No leaderboard activity yet',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+              ),
+            ),
+            const SizedBox(height: 4),
+            Center(
+              child: Text(
+                'Start scanning to climb the community ranks!',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: colors.onSurfaceVariant,
                 ),
               ),
             ),
-          ),
-          Expanded(child: _buildLeaderboardTab(context)),
+          ],
+        ),
+      );
+    }
+
+    final ranks = _computeCompetitionRanks(users);
+    final currentIndex =
+        users.indexWhere((u) => currentUserId != null && u.userId == currentUserId);
+    final topThree = users.take(3).toList();
+    final rest = users.length > 3 ? users.sublist(3) : <UserProfile>[];
+
+    return RefreshIndicator(
+      onRefresh: _loadLeaderboards,
+      child: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          // --- Current User Highlight ---
+          if (currentIndex != -1) ...[
+            Card(
+              color: colors.primaryContainer,
+              child: ListTile(
+                leading: CircleAvatar(
+                  backgroundColor: colors.primary,
+                  foregroundColor: colors.onPrimary,
+                  child: Text(
+                    '#${ranks[currentIndex]}',
+                    style: const TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                ),
+                title: Text(
+                  'Your Standing (${users[currentIndex].name})',
+                  style: TextStyle(
+                    fontWeight: FontWeight.bold,
+                    color: colors.onPrimaryContainer,
+                  ),
+                  overflow: TextOverflow.ellipsis,
+                ),
+                subtitle: Text(
+                  '${users[currentIndex].points} EcoPoints',
+                  style: TextStyle(color: colors.onPrimaryContainer),
+                ),
+              ),
+            ),
+            const SizedBox(height: 16),
+          ],
+
+          // --- Top 3 Podium ---
+          _buildPodium(topThree, ranks, currentUserId),
+          const SizedBox(height: 16),
+
+          // --- Remaining Ranks ---
+          ...List.generate(rest.length, (i) {
+            final rank = ranks[i + 3];
+            final user = rest[i];
+            final isMe = currentUserId != null && user.userId == currentUserId;
+            return Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Card(
+                color: isMe
+                    ? colors.primaryContainer.withValues(alpha: 0.45)
+                    : null,
+                child: ListTile(
+                  leading: SizedBox(
+                    width: 36,
+                    child: Center(
+                      child: Text(
+                        '#$rank',
+                        style: theme.textTheme.titleMedium?.copyWith(
+                          fontWeight: FontWeight.bold,
+                          color: colors.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                  ),
+                  title: Text(
+                    user.name,
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  subtitle: Text('${user.points} EcoPoints'),
+                  trailing: CircleAvatar(
+                    radius: 18,
+                    backgroundColor: colors.secondaryContainer,
+                    backgroundImage:
+                        (user.photoUrl != null && user.photoUrl!.isNotEmpty)
+                            ? NetworkImage(user.photoUrl!)
+                            : null,
+                    child: (user.photoUrl == null || user.photoUrl!.isEmpty)
+                        ? Text(
+                            user.initials,
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                              color: colors.onSecondaryContainer,
+                            ),
+                          )
+                        : null,
+                  ),
+                ),
+              ),
+            );
+          }),
         ],
       ),
     );
   }
 
-  /// Builds the content for a leaderboard tab (currently only Global is fully implemented).
-  Widget _buildLeaderboardTab(BuildContext context) {
-    // Use FutureBuilder or manage state directly as we are doing
-    // Since we load data in initState and on refresh, direct state management is okay for now.
-    // FutureBuilder would be useful if this tab loaded data independently.
-
-    if (_isLoading) {
-      return const Center(child: CircularProgressIndicator());
-    } else if (_errorMessage.isNotEmpty) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(16.0),
-          child: Text(_errorMessage, style: const TextStyle(color: Colors.red)),
-        ),
-      );
-    } else if (_leaderboardData.isEmpty) {
-      return const Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(Icons.leaderboard, size: 50, color: Colors.grey),
-            SizedBox(height: 10),
-            Text('No leaderboard data available yet.'),
-            Text('Start contributing to climb the ranks!'),
-          ],
-        ),
-      );
-    } else {
-      return ListView.builder(
-        padding: const EdgeInsets.all(16.0),
-        itemCount: _leaderboardData.length,
-        itemBuilder: (context, index) {
-          final user = _leaderboardData[index];
-          final int rank = index + 1; // Ranks start from 1
-          return _buildLeaderboardItem(context, user, rank);
-        },
-      );
-    }
-  }
-
-  /// Builds a single item (row) in the leaderboard list.
-  Widget _buildLeaderboardItem(
-    BuildContext context,
-    UserProfile user,
-    int rank,
+  Widget _buildPodium(
+    List<UserProfile> topThree,
+    List<int> ranks,
+    String? currentUserId,
   ) {
-    // Determine rank-specific styling (Top 3 get special treatment)
-    Color rankColor = Colors.black87;
-    IconData? rankIcon;
-    Color? rankIconColor;
-    Color? rankBackgroundColor;
-    double rankFontSize = 18.0;
-
-    if (rank == 1) {
-      rankColor = Colors.orange;
-      rankIcon = Icons.workspace_premium; // Trophy icon
-      rankIconColor = Colors.orange;
-      rankBackgroundColor = Colors.orange.shade50;
-      rankFontSize = 22.0;
-    } else if (rank == 2) {
-      rankColor = Colors.grey.shade600;
-      rankIcon = Icons.workspace_premium_outlined; // Silver trophy
-      rankIconColor = Colors.grey;
-      rankBackgroundColor = Colors.grey.shade100;
-      rankFontSize = 20.0;
-    } else if (rank == 3) {
-      rankColor = Colors.brown.shade600;
-      rankIcon = Icons.workspace_premium_outlined; // Bronze trophy
-      rankIconColor = Colors.brown;
-      rankBackgroundColor = Colors.brown.shade50;
-      rankFontSize = 19.0;
+    final slots =
+        <({UserProfile user, int rank, Color medalColor, double height})>[];
+    if (topThree.length >= 2) {
+      slots.add((
+        user: topThree[1],
+        rank: ranks[1],
+        medalColor: const Color(0xFF90A4AE),
+        height: 144,
+      ));
+    }
+    if (topThree.isNotEmpty) {
+      slots.add((
+        user: topThree[0],
+        rank: ranks[0],
+        medalColor: const Color(0xFFFFA000),
+        height: 168,
+      ));
+    }
+    if (topThree.length >= 3) {
+      slots.add((
+        user: topThree[2],
+        rank: ranks[2],
+        medalColor: const Color(0xFF8D6E63),
+        height: 134,
+      ));
     }
 
-    return Card(
-      color: Color(0xFFF9FBF9),
-      margin: const EdgeInsets.symmetric(vertical: 8.0),
-      elevation: 2,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-      child: ListTile(
-        // --- Rank Number ---
-        leading: Container(
-          width: 50,
-          height: 50,
-          decoration: BoxDecoration(
-            color: rankBackgroundColor ?? Colors.transparent,
-            shape: BoxShape.circle,
-            border: rank == 1 || rank == 2 || rank == 3
-                ? Border.all(
-                    color: rankIconColor ?? Colors.transparent,
-                    width: 2,
-                  )
-                : null,
-          ),
-          child: rankIcon != null
-              ? Icon(rankIcon, color: rankIconColor, size: 30)
-              : Center(
-                  child: Text(
-                    '$rank',
-                    style: TextStyle(
-                      fontSize: rankFontSize,
-                      fontWeight: FontWeight.bold,
-                      color: rankColor,
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.end,
+      children: slots.map((slot) {
+        final isMe =
+            currentUserId != null && slot.user.userId == currentUserId;
+        return Expanded(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 4),
+            child: Card(
+              color: isMe
+                  ? Theme.of(context)
+                      .colorScheme
+                      .primaryContainer
+                      .withValues(alpha: 0.5)
+                  : null,
+              child: Container(
+                height: slot.height,
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(
+                      Icons.workspace_premium_rounded,
+                      color: slot.medalColor,
+                      size: slot.rank == 1 ? 30 : 24,
                     ),
-                  ),
+                    const SizedBox(height: 6),
+                    CircleAvatar(
+                      radius: slot.rank == 1 ? 22 : 18,
+                      backgroundColor: slot.medalColor.withValues(alpha: 0.2),
+                      backgroundImage: (slot.user.photoUrl != null &&
+                              slot.user.photoUrl!.isNotEmpty)
+                          ? NetworkImage(slot.user.photoUrl!)
+                          : null,
+                      child: (slot.user.photoUrl == null ||
+                              slot.user.photoUrl!.isEmpty)
+                          ? Text(
+                              slot.user.initials,
+                              style: TextStyle(
+                                fontWeight: FontWeight.bold,
+                                color: slot.medalColor,
+                              ),
+                            )
+                          : null,
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      slot.user.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontWeight: FontWeight.bold,
+                        fontSize: 12,
+                      ),
+                    ),
+                    Text(
+                      '${slot.user.points} pts',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: slot.medalColor,
+                      ),
+                    ),
+                  ],
                 ),
-        ),
-        // --- User Info ---
-        title: Text(
-          user.name,
-          style: const TextStyle(fontWeight: FontWeight.w500),
-          overflow: TextOverflow.ellipsis, // Handle long names
-        ),
-        subtitle: Text(
-          '${user.points} points',
-          style: const TextStyle(color: Colors.grey),
-        ),
-        // --- Profile Picture (Placeholder) ---
-        trailing: CircleAvatar(
-          radius: 20,
-          // backgroundImage: user.photoUrl != null ? NetworkImage(user.photoUrl!) : null,
-          child: user.photoUrl == null
-              ? const Icon(Icons.person, size: 20)
-              : null,
-        ),
-      ),
+              ),
+            ),
+          ),
+        );
+      }).toList(),
     );
   }
 }

@@ -1,52 +1,51 @@
-// lib/screens/global_map_view_screen.dart
-import 'package:ecosense/screens/nav_wrapper.dart';
+// lib/screens/map.dart
+import 'package:ecosense/models/data_point.dart';
+import 'package:ecosense/services/data_service.dart';
+import 'package:ecosense/services/location_service.dart';
+import 'package:ecosense/utils/sensor_thresholds.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
+import 'package:flutter_map_marker_cluster/flutter_map_marker_cluster.dart';
 import 'package:geocoding/geocoding.dart';
+import 'package:intl/intl.dart';
 import 'package:latlong2/latlong.dart';
-import 'package:flutter_map_marker_cluster/flutter_map_marker_cluster.dart'; // For clustering
-import '../models/data_point.dart';
-import '../services/data_service.dart';
+import 'package:share_plus/share_plus.dart';
 
 class GlobalMapViewScreen extends StatefulWidget {
-  const GlobalMapViewScreen({super.key});
+  final bool isEmbeddedTab;
+
+  const GlobalMapViewScreen({super.key, this.isEmbeddedTab = false});
 
   @override
   State<GlobalMapViewScreen> createState() => _GlobalMapViewScreenState();
 }
 
 class _GlobalMapViewScreenState extends State<GlobalMapViewScreen> {
-  late MapController _mapController;
+  final MapController _mapController = MapController();
+  final TextEditingController _searchController = TextEditingController();
+  final DataService _dataService = DataService();
+  final LocationService _locationService = LocationService();
+
   List<DataPoint> _dataPoints = [];
   bool _isLoading = true;
+  bool _isLocating = false;
   String _errorMessage = '';
-  // Marker clustering
-  MarkerClusterLayerOptions _clusterOptions = MarkerClusterLayerOptions(
-    builder: (context, markers) {
-      return Text('');
-    },
-  );
 
-  // Initial map position (centered, zoomed out)
-  static final LatLng _initialCenter = LatLng(
-    0.0,
-    0.0,
-  ); // Roughly center on equator
-
-  // Search and Filter State
-  final TextEditingController _searchController = TextEditingController();
-  String _selectedParameter =
-      'all'; // 'all', 'air_quality', 'noise_level', 'light_intensity'
+  // Standardized Filter State
+  String _selectedParameter = 'all'; // 'all', 'pressure', 'noise_level', 'light_intensity'
   DateTimeRange? _selectedDateRange;
-  double _selectedRadiusKm = 10.0; // Default radius in km
+  bool _radiusFilterEnabled = false;
+  double _selectedRadiusKm = 25.0;
+  LatLng? _userLocation;
 
-  static const double _initialZoom = 2.0;
+  static const LatLng _defaultCenter = LatLng(4.1530, 9.2790);
+  static const double _defaultZoom = 4.0;
 
   @override
   void initState() {
     super.initState();
-    _mapController = MapController();
-    _loadMapData(); // Load data when the screen initializes
+    _loadMapData();
+    _centerOnUserLocation(silent: true);
   }
 
   @override
@@ -56,7 +55,32 @@ class _GlobalMapViewScreenState extends State<GlobalMapViewScreen> {
     super.dispose();
   }
 
-  /// Fetches data points and updates the map markers.
+  Future<void> _centerOnUserLocation({bool silent = false}) async {
+    if (_isLocating) return;
+    setState(() => _isLocating = true);
+    try {
+      final pos = await _locationService.getCurrentLocationSafely();
+      if (!mounted) return;
+      if (pos != null) {
+        final target = LatLng(pos.latitude, pos.longitude);
+        setState(() => _userLocation = target);
+        _mapController.move(target, 13.0);
+        if (_radiusFilterEnabled) {
+          await _loadMapData();
+        }
+      } else if (!silent) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Unable to determine your current GPS location.'),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isLocating = false);
+    }
+  }
+
   Future<void> _loadMapData() async {
     setState(() {
       _isLoading = true;
@@ -64,58 +88,78 @@ class _GlobalMapViewScreenState extends State<GlobalMapViewScreen> {
     });
 
     try {
-      // Fetch latest data points (adjust limit as needed, consider pagination for large datasets)
-      List<DataPoint> fetchedPoints = await DataService().fetchLatestGlobalData(
-        limit: 200,
+      final DateTime? start = _selectedDateRange?.start;
+      final DateTime? end = _selectedDateRange != null
+          ? DateTime(
+              _selectedDateRange!.end.year,
+              _selectedDateRange!.end.month,
+              _selectedDateRange!.end.day,
+              23,
+              59,
+              59,
+            )
+          : null;
+
+      final LatLng filterCenter = _userLocation ?? _defaultCenter;
+
+      final fetchedPoints = await _dataService.fetchFilteredDataPoints(
+        startDate: start,
+        endDate: end,
+        centerLat: _radiusFilterEnabled ? filterCenter.latitude : null,
+        centerLng: _radiusFilterEnabled ? filterCenter.longitude : null,
+        radiusKm: _radiusFilterEnabled ? _selectedRadiusKm : null,
+        limit: 250,
       );
 
+      if (!mounted) return;
       setState(() {
         _dataPoints = fetchedPoints;
         _isLoading = false;
-        // Update cluster options which depend on _dataPoints
-        _updateClusterOptions();
       });
-    } catch (e) {
+    } catch (_) {
+      if (!mounted) return;
       setState(() {
         _isLoading = false;
-        _errorMessage = 'Failed to load map data. Please try again.';
-        // _dataPoints.clear();
-        // _updateClusterOptions(); // Update clusters even on error (will be empty)
+        _errorMessage = 'Failed to load map data. Tap refresh to retry.';
       });
     }
   }
 
-  /// Updates the MarkerClusterLayerOptions based on the current _dataPoints.
-  void _updateClusterOptions() {
-    // Create markers from data points
-    List<Marker> markers = _dataPoints.map((dp) {
-      _getMarkerColor(dp);
+  List<Marker> _buildMarkers() {
+    return _dataPoints.map((dp) {
+      final color = _getMarkerColor(dp);
       return Marker(
-        width: 40.0,
-        height: 40.0,
+        width: 44,
+        height: 44,
         point: LatLng(dp.latitude, dp.longitude),
         child: GestureDetector(
           onTap: () => _showPinDetailsPopup(dp),
           child: Container(
             decoration: BoxDecoration(
-              color: _getMarkerColor(dp), //markerColor,
+              color: color,
               shape: BoxShape.circle,
-              border: Border.all(color: Colors.white, width: 2),
+              border: Border.all(color: Colors.white, width: 2.2),
               boxShadow: const [
                 BoxShadow(
                   color: Colors.black26,
-                  blurRadius: 2,
-                  offset: Offset(0, 1),
+                  blurRadius: 4,
+                  offset: Offset(0, 2),
                 ),
               ],
             ),
             child: Center(
-              child: Text(
-                _getMarkerValue(dp), //dp.airQuality?.toString() ?? '?',
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 10.0,
-                  fontWeight: FontWeight.bold,
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Padding(
+                  padding: const EdgeInsets.all(4),
+                  child: Text(
+                    _getMarkerValue(dp),
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 10,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
                 ),
               ),
             ),
@@ -123,315 +167,251 @@ class _GlobalMapViewScreenState extends State<GlobalMapViewScreen> {
         ),
       );
     }).toList();
-
-    setState(() {
-      // Configure clustering options
-      _clusterOptions = MarkerClusterLayerOptions(
-        maxClusterRadius:
-            120, // Radius in pixels within which markers will be clustered
-        size: const Size(40, 40), // Size of the cluster marker
-        // anchor: AnchorPos.align(AnchorAlign.center),
-        // fitBoundsOptions: const FitBoundsOptions(
-        // padding: EdgeInsets.all(12),
-        // ),
-        markers: markers, // Pass the list of markers
-        polygonOptions: const PolygonOptions(
-          borderColor: Colors.transparent,
-          color: Colors.black12,
-        ),
-        builder: (context, markers) {
-          // Customize the appearance of the cluster marker
-          return Container(
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(20.0),
-              color: _getClusterColor(markers.length), //Colors.blue,
-            ),
-            child: Center(
-              child: Text(
-                markers.length
-                    .toString(), // Show the count of markers in the cluster
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-            ),
-          );
-        },
-      );
-    });
   }
 
-  /// Determines marker color based on Air Quality Index (AQI) or proxy value.
   Color _getMarkerColor(DataPoint dp) {
-    if (_selectedParameter == 'pressure' && dp.pressure != null) {
-      return _getPressureColor(dp.pressure!);
-    } else if (_selectedParameter == 'noise_level' && dp.noiseLevel != null) {
-      return _getNoiseColor(dp.noiseLevel!);
-    } // Good
-    else if (_selectedParameter == 'light_intensity' &&
-        dp.lightIntensity != null) {
-      _getLightColor(dp.lightIntensity!);
-    } // Moderate
-
-    return Colors.grey;
-  }
-
-  static Color _getPressureColor(double? pressure) {
-    if (pressure == null) return Colors.grey;
-    if (pressure < 1000) return Colors.blue;
-    if (pressure < 1013) return Colors.green;
-    if (pressure < 1025) return Colors.yellow;
-    return Colors.orange;
-  }
-
-  Color _getNoiseColor(double? noise) {
-    if (noise == null) return Colors.grey;
-    if (noise < 40) return Colors.green; // Quiet
-    if (noise < 60) return Colors.yellow; // Normal Conversation
-    if (noise < 80) return Colors.orange; // Busy Traffic
-    return Colors.red; // Loud / Potentially harmful
-  }
-
-  Color _getLightColor(int? light) {
-    if (light == null) return Colors.grey;
-    if (light < 50) return Colors.blueGrey; // Dark
-    if (light < 200) return Colors.blue; // Dim
-    if (light < 1000) return Colors.green; // Normal Indoor
-    if (light < 5000) return Colors.yellow; // Bright Indoor
-    return Colors.orange; // Very Bright / Outdoor Sunlight
+    if (_selectedParameter == 'pressure') {
+      return SensorThresholds.pressureColor(dp.pressure);
+    }
+    if (_selectedParameter == 'noise_level') {
+      return SensorThresholds.noiseColor(dp.noiseLevel);
+    }
+    if (_selectedParameter == 'light_intensity') {
+      return SensorThresholds.lightColor(dp.lightIntensity);
+    }
+    // Default ('all'): color by primary available reading
+    if (dp.noiseLevel != null) return SensorThresholds.noiseColor(dp.noiseLevel);
+    if (dp.pressure != null) return SensorThresholds.pressureColor(dp.pressure);
+    if (dp.lightIntensity != null) {
+      return SensorThresholds.lightColor(dp.lightIntensity);
+    }
+    return Colors.blueGrey;
   }
 
   String _getMarkerValue(DataPoint dp) {
     if (_selectedParameter == 'pressure' && dp.pressure != null) {
-      return dp.pressure!.toStringAsFixed(1);
-    } else if (_selectedParameter == 'noise_level' && dp.noiseLevel != null) {
-      return dp.noiseLevel!.toStringAsFixed(1);
-    } else if (_selectedParameter == 'light_intensity' &&
-        dp.lightIntensity != null) {
-      return dp.lightIntensity.toString();
-    } else {
-      // Show a generic indicator or first available value
-      if (dp.pressure != null) return dp.pressure!.toStringAsFixed(1);
-      if (dp.noiseLevel != null) return dp.noiseLevel!.toStringAsFixed(1);
-      if (dp.lightIntensity != null) return dp.lightIntensity.toString();
-      return '?';
+      return dp.pressure!.toStringAsFixed(0);
     }
+    if (_selectedParameter == 'noise_level' && dp.noiseLevel != null) {
+      return dp.noiseLevel!.toStringAsFixed(0);
+    }
+    if (_selectedParameter == 'light_intensity' && dp.lightIntensity != null) {
+      return dp.lightIntensity.toString();
+    }
+    if (dp.noiseLevel != null) return '${dp.noiseLevel!.toStringAsFixed(0)}dB';
+    if (dp.pressure != null) return dp.pressure!.toStringAsFixed(0);
+    if (dp.lightIntensity != null) return '${dp.lightIntensity}';
+    return '?';
   }
 
   Color _getClusterColor(int count) {
-    // Simple color based on cluster size
-    if (count > 50) return Colors.red;
-    if (count > 20) return Colors.orange;
-    if (count > 5) return Colors.yellow;
-    return Colors.green;
+    if (count > 50) return const Color(0xFFC62828);
+    if (count > 20) return const Color(0xFFEF6C00);
+    if (count > 5) return const Color(0xFF0288D1);
+    return const Color(0xFF2E7D32);
   }
 
-  // --- Search Functionality ---
   Future<void> _performSearch() async {
-    String query = _searchController.text.trim();
+    final query = _searchController.text.trim();
     if (query.isEmpty) return;
 
     try {
-      List<Location> locations = await locationFromAddress(query);
-      Location location = locations.first;
-
-      List<Placemark> placemarks = await placemarkFromCoordinates(
-        location.latitude,
-        location.longitude,
-      );
-
-      if (placemarks.isNotEmpty) {
-        if (mounted) {
-          Placemark place = placemarks.first;
-          _mapController.move(
-            LatLng(location.latitude, location.longitude),
-            12.0,
-          ); // Zoom in
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(
-                'Found location: ${place.locality ?? place.subAdministrativeArea ?? ''}, ${place.country ?? ''}'
-                    .trim(),
-              ),
-            ),
-          );
-        }
-      } else {
-        if (mounted) {
-          ScaffoldMessenger.of(
-            context,
-          ).showSnackBar(const SnackBar(content: Text('Location not found.')));
-        }
-      }
-    } catch (e) {
-      if (mounted) {
+      final locations = await locationFromAddress(query);
+      if (locations.isEmpty) {
+        if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Search failed. Please try again.')),
+          const SnackBar(
+            content: Text('Location not found.'),
+            behavior: SnackBarBehavior.floating,
+          ),
         );
+        return;
       }
+
+      final loc = locations.first;
+      _mapController.move(LatLng(loc.latitude, loc.longitude), 12.0);
+
+      String label = query;
+      try {
+        final placemarks = await placemarkFromCoordinates(
+          loc.latitude,
+          loc.longitude,
+        );
+        if (placemarks.isNotEmpty) {
+          final p = placemarks.first;
+          final parts = [p.locality, p.administrativeArea, p.country]
+              .where((s) => s != null && s.trim().isNotEmpty)
+              .toList();
+          if (parts.isNotEmpty) label = parts.join(', ');
+        }
+      } catch (_) {}
+
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Moved to $label'),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Search failed. Check your connection and try again.'),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
     }
   }
-  // --- End Search ---
 
-  // --- Filter Bottom Sheet ---
   void _showFilterBottomSheet() {
-    showModalBottomSheet(
+    String tempParam = _selectedParameter;
+    DateTimeRange? tempRange = _selectedDateRange;
+    bool tempRadiusEnabled = _radiusFilterEnabled;
+    double tempRadiusKm = _selectedRadiusKm;
+
+    showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
       ),
-      builder: (BuildContext context) {
+      builder: (BuildContext sheetContext) {
         return StatefulBuilder(
-          // Use StatefulBuilder to manage state inside the sheet
-          builder: (BuildContext context, StateSetter setState) {
-            return Container(
+          builder: (context, setSheetState) {
+            return Padding(
               padding: EdgeInsets.only(
-                left: 16.0,
-                right: 16.0,
-                top: 16.0,
-                bottom:
-                    MediaQuery.of(context).viewInsets.bottom +
-                    16.0, // Adjust for keyboard
+                left: 20,
+                right: 20,
+                top: 20,
+                bottom: MediaQuery.of(context).viewInsets.bottom + 24,
               ),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Text(
-                    'Filter Data',
-                    style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+                  Text(
+                    'Filter Map Telemetry',
+                    style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                          fontWeight: FontWeight.bold,
+                        ),
                   ),
-                  const SizedBox(height: 20),
+                  const SizedBox(height: 18),
 
-                  const Text(
-                    'Parameter:',
-                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500),
-                  ),
-                  DropdownButton<String>(
-                    isExpanded: true,
-                    value: _selectedParameter,
-                    items:
-                        <String>[
-                          'all',
-                          'air_quality',
-                          'noise_level',
-                          'light_intensity',
-                        ].map<DropdownMenuItem<String>>((String value) {
-                          String displayText = value
-                              .split('_')
-                              .map(
-                                (word) =>
-                                    word[0].toUpperCase() + word.substring(1),
-                              )
-                              .join(' ');
-                          return DropdownMenuItem<String>(
-                            value: value,
-                            child: Text(displayText),
-                          );
-                        }).toList(),
-                    onChanged: (String? newValue) {
-                      if (newValue != null) {
-                        setState(() {
-                          // Update state within the bottom sheet
-                          _selectedParameter = newValue;
-                        });
-                        Navigator.pop(context); // Close sheet after selection
-                        _applyFilters(); // Apply the new filter
-                      }
+                  DropdownButtonFormField<String>(
+                    initialValue: tempParam,
+                    decoration: const InputDecoration(
+                      labelText: 'Display Parameter',
+                    ),
+                    items: const [
+                      DropdownMenuItem(value: 'all', child: Text('All Parameters')),
+                      DropdownMenuItem(
+                        value: 'pressure',
+                        child: Text('Air Pressure (hPa)'),
+                      ),
+                      DropdownMenuItem(
+                        value: 'noise_level',
+                        child: Text('Noise Level (dB SPL)'),
+                      ),
+                      DropdownMenuItem(
+                        value: 'light_intensity',
+                        child: Text('Light Intensity (lux)'),
+                      ),
+                    ],
+                    onChanged: (val) {
+                      if (val != null) setSheetState(() => tempParam = val);
                     },
                   ),
-                  const SizedBox(height: 20),
+                  const SizedBox(height: 16),
 
-                  const Text(
-                    'Date Range:',
-                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500),
-                  ),
-                  ElevatedButton(
-                    onPressed: () async {
-                      final DateTimeRange? picked = await showDateRangePicker(
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.date_range_rounded),
+                    title: Text(
+                      tempRange == null
+                          ? 'Any Date Range'
+                          : '${DateFormat.yMMMd().format(tempRange!.start)} – ${DateFormat.yMMMd().format(tempRange!.end)}',
+                    ),
+                    trailing: tempRange != null
+                        ? IconButton(
+                            icon: const Icon(Icons.clear),
+                            onPressed: () =>
+                                setSheetState(() => tempRange = null),
+                          )
+                        : const Icon(Icons.chevron_right),
+                    onTap: () async {
+                      final picked = await showDateRangePicker(
                         context: context,
                         firstDate: DateTime(2020),
-                        lastDate: DateTime.now().add(const Duration(days: 365)),
-                        initialDateRange: _selectedDateRange,
-                        builder: (context, child) {
-                          return Theme(
-                            data: Theme.of(context).copyWith(
-                              colorScheme: ColorScheme.light(
-                                primary: Theme.of(
-                                  context,
-                                ).primaryColor, // Use app's primary color
-                              ),
-                            ),
-                            child: child!,
-                          );
-                        },
+                        lastDate: DateTime.now().add(const Duration(days: 1)),
+                        initialDateRange: tempRange,
                       );
                       if (picked != null) {
-                        setState(() {
-                          // Update state within the bottom sheet
-                          _selectedDateRange = picked;
-                        });
-                        if (!context.mounted) return;
-                        Navigator.pop(context); // Close sheet
-                        _applyFilters(); // Apply the new filter
+                        setSheetState(() => tempRange = picked);
                       }
                     },
-                    child: Text(
-                      _selectedDateRange == null
-                          ? 'Select Date Range'
-                          : '${_selectedDateRange!.start.day}/${_selectedDateRange!.start.month}/${_selectedDateRange!.start.year} - ${_selectedDateRange!.end.day}/${_selectedDateRange!.end.month}/${_selectedDateRange!.end.year}',
-                    ),
                   ),
-                  const SizedBox(height: 20),
+                  const Divider(),
 
-                  const Text(
-                    'Radius (km):',
-                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Filter by Radius'),
+                    subtitle: Text(
+                      _userLocation != null
+                          ? 'Within ${tempRadiusKm.round()} km of your location'
+                          : 'Within ${tempRadiusKm.round()} km of map reference',
+                    ),
+                    value: tempRadiusEnabled,
+                    onChanged: (val) =>
+                        setSheetState(() => tempRadiusEnabled = val),
                   ),
-                  Slider(
-                    value: _selectedRadiusKm.clamp(1.0, 100.0),
-                    min: 1.0,
-                    max: 100.0,
-                    divisions: 99,
-                    label: _selectedRadiusKm.round().toString(),
-                    onChanged: (double value) {
-                      setState(() {
-                        // Update state within the bottom sheet
-                        _selectedRadiusKm = value;
-                      });
-                    },
-                  ),
-                  Text('${_selectedRadiusKm.round()} km'),
-                  const SizedBox(height: 20),
+                  if (tempRadiusEnabled)
+                    Slider(
+                      value: tempRadiusKm.clamp(1.0, 200.0),
+                      min: 1.0,
+                      max: 200.0,
+                      divisions: 40,
+                      label: '${tempRadiusKm.round()} km',
+                      onChanged: (val) =>
+                          setSheetState(() => tempRadiusKm = val),
+                    ),
+                  const SizedBox(height: 16),
 
                   Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                     children: [
-                      ElevatedButton(
-                        onPressed: () {
-                          // Reset filters
-                          setState(() {
-                            _selectedParameter = 'all';
-                            _selectedDateRange = null;
-                            _selectedRadiusKm = 10.0;
-                          });
-                          Navigator.pop(context); // Close sheet
-                          _applyFilters(); // Apply reset filters
-                        },
-                        child: const Text('Reset'),
+                      Expanded(
+                        child: OutlinedButton(
+                          onPressed: () {
+                            setState(() {
+                              _selectedParameter = 'all';
+                              _selectedDateRange = null;
+                              _radiusFilterEnabled = false;
+                              _selectedRadiusKm = 25.0;
+                            });
+                            Navigator.pop(sheetContext);
+                            _loadMapData();
+                          },
+                          child: const Text('Reset'),
+                        ),
                       ),
-                      ElevatedButton(
-                        onPressed: () {
-                          Navigator.pop(context); // Close sheet
-                          _applyFilters(); // Apply the selected filters
-                        },
-                        child: const Text('Apply Filters'),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: FilledButton(
+                          onPressed: () {
+                            setState(() {
+                              _selectedParameter = tempParam;
+                              _selectedDateRange = tempRange;
+                              _radiusFilterEnabled = tempRadiusEnabled;
+                              _selectedRadiusKm = tempRadiusKm;
+                            });
+                            Navigator.pop(sheetContext);
+                            _loadMapData();
+                          },
+                          child: const Text('Apply Filters'),
+                        ),
                       ),
                     ],
                   ),
-                  const SizedBox(height: 20),
                 ],
               ),
             );
@@ -441,68 +421,101 @@ class _GlobalMapViewScreenState extends State<GlobalMapViewScreen> {
     );
   }
 
-  Future<void> _applyFilters() async {
-    // This is where you would re-fetch data based on the selected filters
-    // For now, we'll just reload all data and rely on UI filtering (marker color/value)
-    // A more efficient approach would involve querying Firestore with filters
-    await _loadMapData(); // Reload data (could be optimized with actual filtering)
-    // Update cluster options to reflect new filters (marker colors/values)
-    _updateClusterOptions();
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Filters applied (UI only for now).')),
-      );
-    }
-  }
-  // --- End Filter Bottom Sheet ---
+  void _showPinDetailsPopup(DataPoint dp) {
+    final formattedTime =
+        DateFormat.yMMMd().add_jm().format(dp.timestamp.toLocal());
 
-  // --- Pin Details Popup ---
-  void _showPinDetailsPopup(DataPoint dataPoint) {
-    showModalBottomSheet(
+    showModalBottomSheet<void>(
       context: context,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
       ),
-      builder: (BuildContext context) {
-        return Container(
-          padding: const EdgeInsets.all(16.0),
+      builder: (BuildContext ctx) {
+        final theme = Theme.of(ctx);
+        final colors = theme.colorScheme;
+        return Padding(
+          padding: const EdgeInsets.all(20),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(
+                    'Environmental Reading',
+                    style: theme.textTheme.titleLarge?.copyWith(
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.close),
+                    onPressed: () => Navigator.pop(ctx),
+                  ),
+                ],
+              ),
               Text(
-                'Data Point Details',
-                style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-                  fontWeight: FontWeight.bold,
+                'By ${dp.submittedByName} • $formattedTime',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: colors.onSurfaceVariant,
                 ),
               ),
-              const SizedBox(height: 10),
-              Text('Contributor: ${dataPoint.submittedByName}'),
+              const SizedBox(height: 4),
               Text(
-                'Time: ${dataPoint.timestamp.toLocal()}',
-              ), // Format as needed
-              if (dataPoint.pressure != null)
-                Text('Pressure: ${dataPoint.pressure!.toStringAsFixed(1)} hPa'),
-              if (dataPoint.noiseLevel != null)
-                Text('Noise: ${dataPoint.noiseLevel?.toStringAsFixed(1)} dB'),
-              if (dataPoint.lightIntensity != null)
-                Text('Light: ${dataPoint.lightIntensity} lux'),
-              const SizedBox(height: 10),
+                'Coordinates: ${dp.latitude.toStringAsFixed(5)}, ${dp.longitude.toStringAsFixed(5)}',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: colors.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 16),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  if (dp.pressure != null)
+                    _detailChip(
+                      'Pressure: ${dp.pressure!.toStringAsFixed(1)} hPa • ${SensorThresholds.pressureGrade(dp.pressure)}',
+                      SensorThresholds.pressureColor(
+                        dp.pressure,
+                        brightness: theme.brightness,
+                      ),
+                    ),
+                  if (dp.noiseLevel != null)
+                    _detailChip(
+                      'Noise: ${dp.noiseLevel!.toStringAsFixed(1)} dB • ${SensorThresholds.noiseGrade(dp.noiseLevel)}',
+                      SensorThresholds.noiseColor(
+                        dp.noiseLevel,
+                        brightness: theme.brightness,
+                      ),
+                    ),
+                  if (dp.lightIntensity != null)
+                    _detailChip(
+                      'Light: ${dp.lightIntensity} lux • ${SensorThresholds.lightGrade(dp.lightIntensity)}',
+                      SensorThresholds.lightColor(
+                        dp.lightIntensity,
+                        brightness: theme.brightness,
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 18),
               Row(
                 mainAxisAlignment: MainAxisAlignment.end,
                 children: [
-                  TextButton(
+                  OutlinedButton.icon(
                     onPressed: () {
-                      // Implement share logic (e.g., using share_plus)
-                      Navigator.pop(context);
+                      Navigator.pop(ctx);
+                      final shareText = 'EcoSense Environmental Reading\n'
+                          'Contributor: ${dp.submittedByName}\n'
+                          'Time: $formattedTime\n'
+                          'Location: ${dp.latitude.toStringAsFixed(5)}, ${dp.longitude.toStringAsFixed(5)}\n'
+                          '${dp.pressure != null ? "Air Pressure: ${dp.pressure!.toStringAsFixed(1)} hPa\n" : ""}'
+                          '${dp.noiseLevel != null ? "Noise Level: ${dp.noiseLevel!.toStringAsFixed(1)} dB\n" : ""}'
+                          '${dp.lightIntensity != null ? "Light Intensity: ${dp.lightIntensity} lux" : ""}';
+                      SharePlus.instance.share(ShareParams(text: shareText));
                     },
-                    child: const Text('Share'),
-                  ),
-                  TextButton(
-                    onPressed: () {
-                      Navigator.pop(context);
-                    },
-                    child: const Text('Close'),
+                    icon: const Icon(Icons.share_outlined, size: 18),
+                    label: const Text('Share'),
                   ),
                 ],
               ),
@@ -513,173 +526,289 @@ class _GlobalMapViewScreenState extends State<GlobalMapViewScreen> {
     );
   }
 
-  /// Reloads data, useful for pull-to-refresh or manual refresh.
-  Future<void> _refreshData() async {
-    await _loadMapData();
+  Widget _detailChip(String label, Color color) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          color: color,
+          fontWeight: FontWeight.w600,
+          fontSize: 13,
+        ),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final markers = _buildMarkers();
+
     return Scaffold(
       appBar: AppBar(
-        backgroundColor: Colors.transparent,
-        elevation: 0,
-        title: const Text(
-          'Global Environmental Map',
-          style: TextStyle(
-            fontSize: 18,
-            fontWeight: FontWeight.bold,
-            color: Color(0xFF101910),
-          ),
-        ),
-        leading: IconButton(
-          icon: const Icon(Icons.arrow_back_ios_new, color: Color(0xFF101910)),
-          onPressed: () => Navigator.of(
-            context,
-          ).push(MaterialPageRoute(builder: (context) => const NavWrapper())),
-        ),
+        title: const Text('Global Environmental Map'),
+        leading: widget.isEmbeddedTab
+            ? null
+            : IconButton(
+                icon: const Icon(Icons.arrow_back_ios_new),
+                onPressed: () => Navigator.of(context).pop(),
+              ),
         actions: [
-          // IconButton(icon: const Icon(Icons.filter_list), onPressed: _refreshData),
-          // Add filter button if needed
           IconButton(
-            icon: const Icon(Icons.filter_list),
+            icon: Badge(
+              isLabelVisible: _selectedParameter != 'all' ||
+                  _selectedDateRange != null ||
+                  _radiusFilterEnabled,
+              child: const Icon(Icons.tune_rounded),
+            ),
+            tooltip: 'Filter Readings',
             onPressed: _showFilterBottomSheet,
           ),
         ],
       ),
       body: Stack(
         children: [
-          // --- Search Bar ---
-          Positioned(
-            top: 10,
-            left: 10,
-            right: 10,
-            child: Container(
-              height: 50,
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(30),
-                boxShadow: [BoxShadow(color: Colors.black26, blurRadius: 5)],
-              ),
-              child: TextField(
-                controller: _searchController,
-                decoration: const InputDecoration(
-                  hintText: 'Search location...',
-                  border: InputBorder.none,
-                  contentPadding: EdgeInsets.symmetric(horizontal: 20),
-                  prefixIcon: Icon(Icons.search),
-                ),
-                onSubmitted: (value) =>
-                    _performSearch(), // Trigger search on Enter/Submit
-              ),
-            ),
-          ),
-
-          // --- Map ---
+          // --- 1. Map Layer (bottom of Stack so controls paint on top!) ---
           FlutterMap(
             mapController: _mapController,
-            options: MapOptions(
-              initialCenter: _initialCenter,
-              initialZoom: _initialZoom,
-              // Add interactivity options as needed
-              //onTap: _handleMapTap, // Example for handling map taps
-              //onPositionChanged: _onPositionChanged, // For loading data based on map movement (advanced)
+            options: const MapOptions(
+              initialCenter: _defaultCenter,
+              initialZoom: _defaultZoom,
             ),
             children: [
-              // --- Tile Layer (OpenStreetMap) ---
               TileLayer(
-                // Default OSM tile source
-                urlTemplate:
-                    'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
-                subdomains: const [
-                  'a',
-                  'b',
-                  'c',
-                ], // Subdomains for load balancing
-                userAgentPackageName:
-                    'com.example.ecosense', // Replace with your app's package name
-                // Add attribution for OSM (important!)
+                urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                userAgentPackageName: 'com.example.ecosense',
               ),
-              // --- Attribution Widget ---
-              // const AttributionWidget.defaultWidget(
-              //   source: 'OpenStreetMap contributors',
-              //   onSourceTapped: null, // Or link to OSM website
-              // ),
-              // --- Marker Cluster Layer ---
-              // This layer will display markers and handle clustering automatically
-              MarkerClusterLayerWidget(options: _clusterOptions),
+              MarkerClusterLayerWidget(
+                options: MarkerClusterLayerOptions(
+                  maxClusterRadius: 90,
+                  size: const Size(52, 52),
+                  markers: markers,
+                  polygonOptions: const PolygonOptions(
+                    borderColor: Colors.transparent,
+                    color: Colors.black12,
+                  ),
+                  builder: (context, clusterMarkers) {
+                    final clusterColor = _getClusterColor(clusterMarkers.length);
+                    return Container(
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: clusterColor.withValues(alpha: 0.28),
+                      ),
+                      padding: const EdgeInsets.all(5),
+                      child: Container(
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: clusterColor,
+                          border: Border.all(color: Colors.white, width: 2),
+                        ),
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            const Icon(
+                              Icons.layers_rounded,
+                              size: 11,
+                              color: Colors.white,
+                            ),
+                            Text(
+                              clusterMarkers.length.toString(),
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 11,
+                                fontWeight: FontWeight.bold,
+                                height: 1.0,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
             ],
           ),
 
-          const Positioned(
-            right: 5.0,
-            bottom: 5.0,
-            child: Text(
-              'OpenStreetMap contributors',
-              style: TextStyle(
-                fontSize: 10,
-                color: Colors.black54,
-                backgroundColor: Colors.white70,
-                decoration: TextDecoration.underline,
-              ),
+          // --- 2. Floating Search Bar & Legend (painted ON TOP of Map!) ---
+          Positioned(
+            top: 12,
+            left: 12,
+            right: 12,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Material(
+                  elevation: 3,
+                  borderRadius: BorderRadius.circular(28),
+                  color: colors.surface,
+                  child: TextField(
+                    controller: _searchController,
+                    textInputAction: TextInputAction.search,
+                    decoration: InputDecoration(
+                      hintText: 'Search city or address...',
+                      filled: false,
+                      border: InputBorder.none,
+                      enabledBorder: InputBorder.none,
+                      focusedBorder: InputBorder.none,
+                      prefixIcon: const Icon(Icons.search),
+                      suffixIcon: IconButton(
+                        icon: const Icon(Icons.arrow_forward_rounded),
+                        onPressed: _performSearch,
+                      ),
+                    ),
+                    onSubmitted: (_) => _performSearch(),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                _buildLegendPill(context),
+              ],
             ),
           ),
-          if (_isLoading) const Center(child: CircularProgressIndicator()),
-          if (_errorMessage.isNotEmpty)
-            Center(
+
+          // --- 3. Attribution ---
+          const Positioned(
+            left: 8,
+            bottom: 8,
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: Colors.white70,
+                borderRadius: BorderRadius.all(Radius.circular(4)),
+              ),
               child: Padding(
-                padding: const EdgeInsets.all(16.0),
+                padding: EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                 child: Text(
-                  _errorMessage,
-                  style: const TextStyle(color: Colors.red),
+                  '© OpenStreetMap contributors',
+                  style: TextStyle(fontSize: 10, color: Colors.black87),
                 ),
               ),
             ),
-          // Add zoom controls
+          ),
+
+          // --- 4. Loading / Error Overlay ---
+          if (_isLoading)
+            const Center(child: CircularProgressIndicator()),
+          if (_errorMessage.isNotEmpty)
+            Center(
+              child: Card(
+                margin: const EdgeInsets.all(24),
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Text(
+                    _errorMessage,
+                    style: TextStyle(color: colors.error),
+                  ),
+                ),
+              ),
+            ),
+
+          // --- 5. Map Controls (Unique Hero Tags!) ---
           Positioned(
-            right: 10,
-            bottom: 100, // Adjust based on UI
+            right: 12,
+            bottom: 20,
             child: Column(
+              mainAxisSize: MainAxisSize.min,
               children: [
-                FloatingActionButton(
-                  mini: true,
+                FloatingActionButton.small(
+                  heroTag: 'map_my_location',
+                  onPressed: () => _centerOnUserLocation(silent: false),
+                  tooltip: 'My Location',
+                  child: _isLocating
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.my_location_rounded),
+                ),
+                const SizedBox(height: 8),
+                FloatingActionButton.small(
+                  heroTag: 'map_zoom_in',
                   onPressed: () {
                     _mapController.move(
                       _mapController.camera.center,
                       _mapController.camera.zoom + 1.0,
                     );
                   },
-                  backgroundColor: Theme.of(context).primaryColor,
+                  tooltip: 'Zoom In',
                   child: const Icon(Icons.add),
                 ),
-                const SizedBox(height: 10),
-                FloatingActionButton(
-                  mini: true,
+                const SizedBox(height: 8),
+                FloatingActionButton.small(
+                  heroTag: 'map_zoom_out',
                   onPressed: () {
                     _mapController.move(
                       _mapController.camera.center,
                       _mapController.camera.zoom - 1.0,
                     );
                   },
-                  backgroundColor: Theme.of(context).primaryColor,
+                  tooltip: 'Zoom Out',
                   child: const Icon(Icons.remove),
+                ),
+                const SizedBox(height: 8),
+                FloatingActionButton.small(
+                  heroTag: 'map_refresh',
+                  onPressed: _loadMapData,
+                  tooltip: 'Refresh Pins',
+                  child: const Icon(Icons.refresh_rounded),
                 ),
               ],
             ),
           ),
         ],
       ),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: _refreshData,
-        icon: const Icon(Icons.refresh),
-        label: const Text('Refresh'),
-        backgroundColor: Theme.of(context).primaryColor,
+    );
+  }
+
+  Widget _buildLegendPill(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final String activeLabel = switch (_selectedParameter) {
+      'pressure' => 'Air Pressure (hPa)',
+      'noise_level' => 'Noise (dB SPL)',
+      'light_intensity' => 'Light (lux)',
+      _ => 'All Metrics (${_dataPoints.length})',
+    };
+
+    return Material(
+      elevation: 2,
+      borderRadius: BorderRadius.circular(20),
+      color: colors.surface.withValues(alpha: 0.94),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _legendDot(const Color(0xFF2E7D32)),
+            const SizedBox(width: 4),
+            _legendDot(const Color(0xFFF9A825)),
+            const SizedBox(width: 4),
+            _legendDot(const Color(0xFFEF6C00)),
+            const SizedBox(width: 4),
+            _legendDot(const Color(0xFFC62828)),
+            const SizedBox(width: 8),
+            Text(
+              activeLabel,
+              style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+            ),
+          ],
+        ),
       ),
-      // Optional: Add a FAB for location or other actions
-      // floatingActionButton: FloatingActionButton(
-      //   onPressed: _goToCurrentLocation, // Implement this method
-      //   child: const Icon(Icons.my_location),
-      // ),
+    );
+  }
+
+  Widget _legendDot(Color color) {
+    return Container(
+      width: 9,
+      height: 9,
+      decoration: BoxDecoration(color: color, shape: BoxShape.circle),
     );
   }
 }

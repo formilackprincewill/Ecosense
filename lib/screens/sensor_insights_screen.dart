@@ -1,12 +1,14 @@
 // lib/screens/sensor_insights_screen.dart
 import 'dart:io';
+import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart';
-import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:intl/intl.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 
 import '../models/analytics_models.dart';
 import '../services/analytics_api_service.dart';
+import '../utils/sensor_thresholds.dart';
 
 class SensorInsightsScreen extends StatefulWidget {
   const SensorInsightsScreen({super.key});
@@ -16,13 +18,15 @@ class SensorInsightsScreen extends StatefulWidget {
 }
 
 class _SensorInsightsScreenState extends State<SensorInsightsScreen> {
-  final _supabase = Supabase.instance.client;
-  final _analyticsService = AnalyticsApiService();
+  final AnalyticsApiService _analyticsService = AnalyticsApiService();
 
-  List<SensorData>? _allData;
+  List<SensorData> _recentRows = [];
   AnalyticsResult? _result;
   bool _isLoading = true;
-  bool _isUsingFallbackData = false; // Flags if the backend connection failed
+  String? _errorMessage;
+
+  int _selectedDays = 30; // 7, 30, or 0 (All-Time)
+  String _chartMetric = 'noise'; // 'noise', 'light', 'pressure'
 
   @override
   void initState() {
@@ -33,536 +37,645 @@ class _SensorInsightsScreenState extends State<SensorInsightsScreen> {
   Future<void> _loadDataPipeline() async {
     setState(() {
       _isLoading = true;
-      _isUsingFallbackData = false;
+      _errorMessage = null;
     });
 
-    List<SensorData>? mappedData;
-
     try {
-      // 1. Attempt to gather raw metrics from Supabase
-      final List<dynamic> response = await _supabase
-          .from('data_points')
-          .select();
-      mappedData = response.map((json) => SensorData.fromJson(json)).toList();
-    } catch (dbError) {
-      debugPrint('Supabase Database Fetch Failed: $dbError');
-      // Keep mappedData as null or empty, allowing the UI state checks to handle it gracefully
-    }
-
-    try {
-      // 2. Attempt to pull calculations from ASP.NET Core Web API
-      final calculationResult = await _analyticsService.fetchSensorInsights();
-
-      setState(() {
-        _allData = mappedData ?? [];
-        _result = calculationResult;
-        _isLoading = false;
-        _isUsingFallbackData = false;
-      });
-    } catch (apiError) {
-      debugPrint('Backend API Service Connection Failed: $apiError');
-
-      // Calculate a dynamic total based on successfully fetched database items if available
-      final fallbackRecordCount = mappedData != null ? mappedData.length : 0;
-
-      // 3. Fallback Generation: Construct structural default values to preserve interface layout
-      final fallbackCalculationResult = AnalyticsResult(
-        totalRecords: fallbackRecordCount > 0 ? fallbackRecordCount : 120,
-        noise: MetricSummary(average: 45.0, min: 30.0, max: 85.0),
-        light: MetricSummary(average: 250.0, min: 0.0, max: 900.0),
-        pressure: MetricSummary(average: 1013.25, min: 1008.0, max: 1022.0),
-        predictions: PredictionResult(
-          nextNoise: 48.5,
-          noiseTrend: 'Stable',
-          nextLight: 210.0,
-          lightTrend: 'Decreasing',
-          nextPressure: 1014.1,
-          pressureTrend: 'Increasing',
-        ),
-        locationInsights: [
-          LocationGroup(
-            readableAddress: 'Molyko, Buea (Local Cache Default)',
-            recordCount: fallbackRecordCount > 0 ? fallbackRecordCount : 75,
-            avgNoise: 52.4,
-            noiseTrend: 'Stable',
-            avgLight: 410.0,
-            lightTrend: 'Increasing',
-            avgPressure: 1012.8,
-            pressureTrend: 'Stable',
-            coordinates: '4.1530, 9.2790',
-          ),
-          LocationGroup(
-            readableAddress: 'Great Soppo, Buea (Simulation Mode)',
-            recordCount: 45,
-            avgNoise: 38.1,
-            noiseTrend: 'Decreasing',
-            avgLight: 120.0,
-            lightTrend: 'Stable',
-            avgPressure: 1013.5,
-            pressureTrend: 'Increasing',
-            coordinates: '4.1500, 9.2800',
-          ),
-        ],
+      final rows = await _analyticsService.fetchRecentReadings(
+        limit: 250,
+        days: _selectedDays > 0 ? _selectedDays : null,
+      );
+      final analytics = await _analyticsService.fetchSensorInsights(
+        days: _selectedDays,
+        preloadedRows: rows,
       );
 
+      if (!mounted) return;
       setState(() {
-        _allData = mappedData ?? [];
-        _result = fallbackCalculationResult;
+        _recentRows = rows;
+        _result = analytics;
         _isLoading = false;
-        _isUsingFallbackData =
-            true; // Alerts the presentation tree to show a warning banner
       });
-
-      // Display transient notification snackbar to inform the user
-      // ScaffoldMessenger.of(context).showSnackBar(
-      //   SnackBar(
-      //     content: const Text(
-      //       'Backend unreachable. Loading placeholder telemetry summaries.',
-      //     ),
-      //     backgroundColor: Colors.amber[900],
-      //     duration: const Duration(seconds: 4),
-      //   ),
-      // );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isLoading = false;
+        _errorMessage = 'Could not load environmental analytics: $e';
+      });
     }
   }
 
-  Future<void> _exportToCsvX() async {
-    if (_allData == null || _allData!.isEmpty) return;
+  Future<void> _exportCsv() async {
+    if (_recentRows.isEmpty) return;
 
-    final csvStringPayload = _analyticsService.generateCsv(_allData!);
-    final timestamp = DateTime.now().millisecondsSinceEpoch;
+    try {
+      final csvPayload = _analyticsService.generateCsv(_recentRows);
+      final stamp = DateFormat('yyyyMMdd_HHmmss').format(DateTime.now());
+      final tempDir = await getTemporaryDirectory();
+      final file = File('${tempDir.path}/ecosense_insights_$stamp.csv');
+      await file.writeAsString(csvPayload);
 
-    final tempDir = await getTemporaryDirectory();
-    final filePointer = File('${tempDir.path}/EcoSense_Report_$timestamp.csv');
-    await filePointer.writeAsString(csvStringPayload);
-
-    await Share.shareXFiles([
-      XFile(filePointer.path),
-    ], text: 'EcoSense Environmental CSV Insights Export');
-  }
-
-  Color _getTrendColor(String trend) {
-    switch (trend) {
-      case 'Increasing':
-        return Colors.red;
-      case 'Decreasing':
-        return Colors.green;
-      default:
-        return Colors.blueGrey;
-    }
-  }
-
-  String _getTrendArrow(String trend) {
-    switch (trend) {
-      case 'Increasing':
-        return '↑ ';
-      case 'Decreasing':
-        return '↓ ';
-      default:
-        return '→ ';
+      await SharePlus.instance.share(
+        ShareParams(
+          files: [XFile(file.path)],
+          text: 'EcoSense Environmental Insights CSV Export',
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('CSV export failed: $e'),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final colors = theme.colorScheme;
 
     return Scaffold(
-      backgroundColor: const Color(0xFFF9FBF9),
       appBar: AppBar(
-        backgroundColor: Colors.transparent,
-        title: const Text(
-          'Sensor Insights',
-          style: TextStyle(
-            fontSize: 18,
-            fontWeight: FontWeight.bold,
-            color: Color(0xFF101910),
-          ),
-        ),
+        title: const Text('Sensor Insights'),
         actions: [
           IconButton(
-            icon: const Icon(Icons.file_present_rounded, color: Colors.green),
-            tooltip: 'Export CSV File',
-            onPressed: (_allData == null || _allData!.isEmpty)
-                ? null
-                : _exportToCsvX,
+            icon: const Icon(Icons.file_download_outlined),
+            tooltip: 'Export CSV',
+            onPressed: _recentRows.isEmpty ? null : _exportCsv,
           ),
           IconButton(
-            icon: const Icon(Icons.refresh,color: Color(0xFF101910),),
+            icon: const Icon(Icons.refresh_rounded),
             tooltip: 'Refresh Telemetry',
             onPressed: _loadDataPipeline,
           ),
         ],
       ),
       body: _isLoading
-          ? Center(
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  const CircularProgressIndicator(),
-                  const SizedBox(height: 16),
-                  Text(
-                    'Connecting to Backend Systems...',
-                    style: theme.textTheme.bodyMedium,
+          ? const Center(child: CircularProgressIndicator())
+          : _errorMessage != null
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.cloud_off_rounded,
+                          size: 48,
+                          color: colors.error,
+                        ),
+                        const SizedBox(height: 12),
+                        Text(
+                          _errorMessage!,
+                          textAlign: TextAlign.center,
+                        ),
+                        const SizedBox(height: 16),
+                        FilledButton(
+                          onPressed: _loadDataPipeline,
+                          child: const Text('Retry'),
+                        ),
+                      ],
+                    ),
                   ),
-                ],
-              ),
-            )
-          : Column(
-              children: [
-                // Warning Banner explaining that the screen is operating on defaults
-                if (_isUsingFallbackData)
-                  // Container(
-                  //   width: double.infinity,
-                  //   color: Colors.amber.shade100,
-                  //   padding: const EdgeInsets.symmetric(
-                  //     vertical: 10,
-                  //     horizontal: 16,
-                  //   ),
-                  //   child: Row(
-                  //     children: [
-                  //       Icon(
-                  //         Icons.cloud_off_rounded,
-                  //         color: Colors.amber.shade900,
-                  //         size: 20,
-                  //       ),
-                  //       const SizedBox(width: 12),
-                  //       Expanded(
-                  //         child: Text(
-                  //           'Using simulation fallbacks. Failed to establish connection with the API engine.',
-                  //           style: TextStyle(
-                  //             color: Colors.amber.shade900,
-                  //             fontSize: 12,
-                  //             fontWeight: FontWeight.bold,
-                  //           ),
-                  //         ),
-                  //       ),
-                  //     ],
-                  //   ),
-                  // ),
+                )
+              : RefreshIndicator(
+                  onRefresh: _loadDataPipeline,
+                  child: ListView(
+                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 28),
+                    children: [
+                      // --- Time Window Selector (Wrap prevents horizontal overflow) ---
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          _windowChip('7 Days', 7),
+                          _windowChip('30 Days', 30),
+                          _windowChip('All Time', 0),
+                          if (_result != null)
+                            Chip(
+                              visualDensity: VisualDensity.compact,
+                              avatar: Icon(
+                                _result!.isLocalFallback
+                                    ? Icons.phone_android_rounded
+                                    : Icons.cloud_done_rounded,
+                                size: 15,
+                                color: colors.primary,
+                              ),
+                              label: Text(
+                                _result!.isLocalFallback
+                                    ? 'Local Calc'
+                                    : 'Supabase RPC',
+                                style: const TextStyle(fontSize: 11),
+                              ),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
 
-                // Primary analytical layout tree
-                Expanded(
-                  child: (_result == null)
-                      ? const Padding(
-                          padding: EdgeInsets.all(24.0),
-                          child: Center(
-                            child: Text(
-                              'No environmental analytics structured. Verify data pipeline state.',
-                              textAlign: TextAlign.center,
-                              style: TextStyle(
-                                color: Colors.amber,
-                                fontWeight: FontWeight.bold,
+                      if (_result == null || _result!.totalRecords == 0)
+                        _buildEmptyState(context)
+                      else ...[
+                        // --- Honest Local Calculation Notice (if SQL RPC not deployed yet) ---
+                        if (_result!.isLocalFallback) ...[
+                          Card(
+                            color: colors.secondaryContainer.withValues(alpha: 0.45),
+                            child: Padding(
+                              padding: const EdgeInsets.all(12),
+                              child: Row(
+                                children: [
+                                  Icon(
+                                    Icons.info_outline_rounded,
+                                    size: 18,
+                                    color: colors.onSecondaryContainer,
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Text(
+                                      'Computing OLS trends directly from live Supabase records. Run the SQL migration to offload calculations to Supabase RPC.',
+                                      style: theme.textTheme.bodySmall?.copyWith(
+                                        color: colors.onSecondaryContainer,
+                                      ),
+                                    ),
+                                  ),
+                                ],
                               ),
                             ),
                           ),
-                        )
-                      : SingleChildScrollView(
-                          padding: const EdgeInsets.all(16.0),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Card(
-                                color: Colors.grey[900],
-                                child: Padding(
-                                  padding: const EdgeInsets.all(16.0),
-                                  child: Row(
-                                    mainAxisAlignment:
-                                        MainAxisAlignment.spaceBetween,
-                                    children: [
-                                      Text(
-                                        'TOTAL CONTROL LOG RECORDS',
-                                        style: TextStyle(
-                                              color: Colors.white70,
-                                              letterSpacing: 1.2,
-                                            ),
-                                      ),
-                                      Text(
-                                        '${_result?.totalRecords}',
-                                        style: TextStyle(
-                                              color: Colors.white,
-                                              fontWeight: FontWeight.bold,
-                                            ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(height: 24),
+                          const SizedBox(height: 12),
+                        ],
 
-                              Text(
-                                'Averages & Predictive Trends',
-                                style: TextStyle(
-                                  color: Color(0xFF101910),
-                                  fontWeight: FontWeight.bold,
-                                ),
-                              ),
-                              const SizedBox(height: 12),
-
-                              _buildCombinedCard(
-                                'Noise Level',
-                                _result!.noise,
-                                _result!.predictions.nextNoise,
-                                _result!.predictions.noiseTrend,
-                                'dB',
-                                theme,
-                              ),
-                              _buildCombinedCard(
-                                'Light Intensity',
-                                _result!.light,
-                                _result!.predictions.nextLight,
-                                _result!.predictions.lightTrend,
-                                'Lux',
-                                theme,
-                              ),
-                              _buildCombinedCard(
-                                'Air Pressure',
-                                _result!.pressure,
-                                _result!.predictions.nextPressure,
-                                _result!.predictions.pressureTrend,
-                                'hPa',
-                                theme,
-                              ),
-
-                              const SizedBox(height: 28),
-                              Text(
-                                'Location-Based Insights',
-                                style: TextStyle(
-                                  color: Color(0xFF101910),
-                                  fontWeight: FontWeight.bold,
-                                ),
-                              ),
-                              const SizedBox(height: 12),
-
-                              ListView.builder(
-                                shrinkWrap: true,
-                                physics: const NeverScrollableScrollPhysics(),
-                                itemCount: _result!.locationInsights.length,
-                                itemBuilder: (context, idx) {
-                                  final LocationGroup loc =
-                                      _result!.locationInsights[idx];
-                                  return Card(
-                                    color: Color(0xFFEAF1E9),
-                                    margin: const EdgeInsets.only(bottom: 12),
-                                    child: Padding(
-                                      padding: const EdgeInsets.all(16.0),
-                                      child: Column(
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.start,
-                                        children: [
-                                          Row(
-                                            mainAxisAlignment:
-                                                MainAxisAlignment.spaceBetween,
-                                            children: [
-                                              Expanded(
-                                                child: Row(
-                                                  children: [
-                                                    const Icon(
-                                                      Icons.location_on,
-                                                      size: 18,
-                                                      color: Colors.blue,
-                                                    ),
-                                                    const SizedBox(width: 6),
-                                                    Expanded(
-                                                      child: Text(
-                                                        loc.readableAddress,
-                                                        style: const TextStyle(
-                                                          fontWeight:
-                                                              FontWeight.bold,
-                                                          color: Color(0xFF101910)
-                                                        ),
-                                                        overflow: TextOverflow
-                                                            .ellipsis,
-                                                      ),
-                                                    ),
-                                                  ],
-                                                ),
-                                              ),
-                                              const SizedBox(width: 8),
-                                              Chip(
-                                                label: Text(
-                                                  '${loc.recordCount} records',
-                                                  style: const TextStyle(
-                                                    fontSize: 11,
-                                                  ),
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                          const SizedBox(height: 12),
-                                          _buildLinearProgressMetric(
-                                            'Noise',
-                                            loc.avgNoise,
-                                            120.0,
-                                            'dB',
-                                            loc.noiseTrend,
-                                            Colors.blue,
-                                          ),
-                                          _buildLinearProgressMetric(
-                                            'Light',
-                                            loc.avgLight,
-                                            1000.0,
-                                            'Lux',
-                                            loc.lightTrend,
-                                            Colors.orange,
-                                          ),
-                                          _buildLinearProgressMetric(
-                                            'Pressure',
-                                            loc.avgPressure,
-                                            1200.0,
-                                            'hPa',
-                                            loc.pressureTrend,
-                                            Colors.green,
-                                          ),
-                                        ],
+                        // --- Total Records Banner ---
+                        Card(
+                          color: colors.primaryContainer,
+                          child: Padding(
+                            padding: const EdgeInsets.all(16),
+                            child: Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      'TOTAL TELEMETRY RECORDS',
+                                      style:
+                                          theme.textTheme.labelSmall?.copyWith(
+                                        letterSpacing: 1.1,
+                                        color: colors.onPrimaryContainer,
+                                        fontWeight: FontWeight.w700,
                                       ),
                                     ),
-                                  );
-                                },
-                              ),
-
-                              const SizedBox(height: 28),
-                              Text(
-                                'Recent Telemetry Log Table',
-                                style: TextStyle(
-                                  color: Color(0xFF101910),
-                                  fontWeight: FontWeight.bold,
-                                ),
-                              ),
-                              const SizedBox(height: 12),
-
-                              Card(
-                                clipBehavior: Clip.antiAlias,
-                                child: (_allData == null || _allData!.isEmpty)
-                                    ? Container(
-                                        width: double.infinity,
-                                        padding: const EdgeInsets.all(24),
-                                        child: const Center(
-                                          child: Text(
-                                            'Log Table Hidden: Database streaming offline.',
-                                            style: TextStyle(
-                                              color: Colors.blueGrey,
-                                              fontStyle: FontStyle.italic,
-                                            ),
-                                          ),
-                                        ),
-                                      )
-                                    : SingleChildScrollView(
-                                        scrollDirection: Axis.horizontal,
-                                        child: DataTable(
-                                          decoration: BoxDecoration(
-                                            color: Color(0xFFEAF1E9),
-                                          ),
-                                          headingRowColor:
-                                              WidgetStateProperty.all(
-                                                theme.dividerColor.withOpacity(
-                                                  0.05,
-                                                ),
-                                              ),
-                                          columns: const [
-                                            DataColumn(
-                                              label: Text('Node User ID'),
-                                            ),
-                                            DataColumn(
-                                              label: Text('Noise (dB)'),
-                                            ),
-                                            DataColumn(
-                                              label: Text('Light (Lux)'),
-                                            ),
-                                            DataColumn(
-                                              label: Text('Pressure (hPa)'),
-                                            ),
-                                            DataColumn(
-                                              label: Text(
-                                                'Location (Lat, Lng)',
-                                              ),
-                                            ),
-                                          ],
-                                          rows: _allData!.take(15).map((item) {
-                                            return DataRow(
-                                              cells: [
-                                                DataCell(
-                                                  SizedBox(
-                                                    width: 110,
-                                                    child: Text(
-                                                      item.userId,
-                                                      overflow:
-                                                          TextOverflow.ellipsis,
-                                                    ),
-                                                  ),
-                                                ),
-                                                DataCell(
-                                                  Text(
-                                                    '${item.readings.noiseLevel ?? "N/A"}',
-                                                  ),
-                                                ),
-                                                DataCell(
-                                                  Text(
-                                                    '${item.readings.lightIntensity ?? "N/A"}',
-                                                  ),
-                                                ),
-                                                DataCell(
-                                                  Text(
-                                                    '${item.readings.pressure ?? "N/A"}',
-                                                  ),
-                                                ),
-                                                DataCell(
-                                                  Text(
-                                                    '${item.readings.latitude.toStringAsFixed(3)}, ${item.readings.longitude.toStringAsFixed(3)}',
-                                                  ),
-                                                ),
-                                              ],
-                                            );
-                                          }).toList(),
-                                        ),
+                                    const SizedBox(height: 4),
+                                    Text(
+                                      _selectedDays == 0
+                                          ? 'Across all historical readings'
+                                          : 'Within the last $_selectedDays days',
+                                      style: theme.textTheme.bodySmall?.copyWith(
+                                        color: colors.onPrimaryContainer
+                                            .withValues(alpha: 0.8),
                                       ),
-                              ),
-                            ],
+                                    ),
+                                  ],
+                                ),
+                                Text(
+                                  '${_result!.totalRecords}',
+                                  style: theme.textTheme.headlineMedium?.copyWith(
+                                    fontWeight: FontWeight.bold,
+                                    color: colors.onPrimaryContainer,
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
                         ),
+                        const SizedBox(height: 20),
+
+                        // --- Interactive Time-Series Chart ---
+                        Text(
+                          'Trend Visualization',
+                          style: theme.textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                        _buildTrendChartCard(context, _result!.timeSeries),
+                        const SizedBox(height: 22),
+
+                        // --- Averages & OLS Predictive Trends ---
+                        Text(
+                          'Averages & OLS Forecasts',
+                          style: theme.textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                        _buildMetricForecastCard(
+                          context: context,
+                          metricKey: 'noise',
+                          title: 'Noise Level',
+                          icon: Icons.graphic_eq_rounded,
+                          summary: _result!.noise,
+                          next: _result!.predictions.nextNoise,
+                          trend: _result!.predictions.noiseTrend,
+                          unit: 'dB',
+                        ),
+                        const SizedBox(height: 10),
+                        _buildMetricForecastCard(
+                          context: context,
+                          metricKey: 'light',
+                          title: 'Light Intensity',
+                          icon: Icons.wb_sunny_rounded,
+                          summary: _result!.light,
+                          next: _result!.predictions.nextLight,
+                          trend: _result!.predictions.lightTrend,
+                          unit: 'lux',
+                        ),
+                        const SizedBox(height: 10),
+                        _buildMetricForecastCard(
+                          context: context,
+                          metricKey: 'pressure',
+                          title: 'Air Pressure',
+                          icon: Icons.speed_rounded,
+                          summary: _result!.pressure,
+                          next: _result!.predictions.nextPressure,
+                          trend: _result!.predictions.pressureTrend,
+                          unit: 'hPa',
+                        ),
+
+                        // --- Spatial Zone Insights ---
+                        if (_result!.locationInsights.isNotEmpty) ...[
+                          const SizedBox(height: 24),
+                          Text(
+                            'Spatial Zone Breakdown',
+                            style: theme.textTheme.titleMedium?.copyWith(
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                          ..._result!.locationInsights.map(
+                            (loc) => Padding(
+                              padding: const EdgeInsets.only(bottom: 10),
+                              child: _buildLocationCard(context, loc),
+                            ),
+                          ),
+                        ],
+
+                        // --- Recent Telemetry Log Table ---
+                        if (_recentRows.isNotEmpty) ...[
+                          const SizedBox(height: 22),
+                          Text(
+                            'Recent Telemetry Log',
+                            style: theme.textTheme.titleMedium?.copyWith(
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                          Card(
+                            clipBehavior: Clip.antiAlias,
+                            child: SingleChildScrollView(
+                              scrollDirection: Axis.horizontal,
+                              child: DataTable(
+                                columnSpacing: 16,
+                                horizontalMargin: 12,
+                                columns: const [
+                                  DataColumn(label: Text('Contributor')),
+                                  DataColumn(label: Text('Noise (dB)')),
+                                  DataColumn(label: Text('Light (lux)')),
+                                  DataColumn(label: Text('Pressure (hPa)')),
+                                  DataColumn(label: Text('Coordinates')),
+                                ],
+                                rows: _recentRows.take(15).map((item) {
+                                  return DataRow(
+                                    cells: [
+                                      DataCell(
+                                        SizedBox(
+                                          width: 110,
+                                          child: Text(
+                                            item.submittedByName,
+                                            overflow: TextOverflow.ellipsis,
+                                          ),
+                                        ),
+                                      ),
+                                      DataCell(
+                                        Text(
+                                          item.readings.noiseLevel
+                                                  ?.toStringAsFixed(1) ??
+                                              'N/A',
+                                        ),
+                                      ),
+                                      DataCell(
+                                        Text(
+                                          item.readings.lightIntensity
+                                                  ?.toString() ??
+                                              'N/A',
+                                        ),
+                                      ),
+                                      DataCell(
+                                        Text(
+                                          item.readings.pressure
+                                                  ?.toStringAsFixed(1) ??
+                                              'N/A',
+                                        ),
+                                      ),
+                                      DataCell(
+                                        Text(
+                                          '${item.readings.latitude.toStringAsFixed(3)}, ${item.readings.longitude.toStringAsFixed(3)}',
+                                        ),
+                                      ),
+                                    ],
+                                  );
+                                }).toList(),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ],
+                  ),
                 ),
-              ],
-            ),
     );
   }
 
-  Widget _buildCombinedCard(
-    String title,
-    MetricSummary summary,
-    double next,
-    String trend,
-    String unit,
-    ThemeData theme,
+  Widget _windowChip(String label, int days) {
+    final selected = _selectedDays == days;
+    return ChoiceChip(
+      label: Text(label),
+      selected: selected,
+      onSelected: (isSelected) {
+        if (isSelected && _selectedDays != days) {
+          setState(() => _selectedDays = days);
+          _loadDataPipeline();
+        }
+      },
+    );
+  }
+
+  Widget _buildEmptyState(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(28),
+        child: Column(
+          children: [
+            Icon(
+              Icons.insights_outlined,
+              size: 52,
+              color: colors.onSurfaceVariant,
+            ),
+            const SizedBox(height: 12),
+            const Text(
+              'No telemetry data in this timeframe',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              'Capture environmental readings from the Home tab to see live OLS forecasts, charts, and zone breakdowns.',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: colors.onSurfaceVariant),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTrendChartCard(
+    BuildContext context,
+    List<TimeSeriesPoint> series,
   ) {
-    final trendColor = _getTrendColor(trend);
-    final trendArrow = _getTrendArrow(trend);
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+
+    final Color lineColor = switch (_chartMetric) {
+      'noise' => const Color(0xFF0288D1),
+      'light' => const Color(0xFFEF6C00),
+      _ => const Color(0xFF2E7D32),
+    };
+
+    final String unit = switch (_chartMetric) {
+      'noise' => 'dB',
+      'light' => 'lux',
+      _ => 'hPa',
+    };
+
+    final List<TimeSeriesPoint> filteredSeries = [];
+    final spots = <FlSpot>[];
+    double? minYVal;
+    double? maxYVal;
+
+    for (final point in series) {
+      final y = switch (_chartMetric) {
+        'noise' => point.avgNoise,
+        'light' => point.avgLight,
+        _ => point.avgPressure,
+      };
+      // Skip missing/zero pressure buckets so valid hPa trends aren't compressed
+      if (_chartMetric == 'pressure' && y <= 0) continue;
+      final idx = filteredSeries.length;
+      filteredSeries.add(point);
+      spots.add(FlSpot(idx.toDouble(), y));
+      if (minYVal == null || y < minYVal) minYVal = y;
+      if (maxYVal == null || y > maxYVal) maxYVal = y;
+    }
+
+    final double ySpread =
+        (minYVal != null && maxYVal != null) ? (maxYVal - minYVal) : 10.0;
+    final double yPad = ySpread < 1.0 ? 2.0 : ySpread * 0.15;
+    final double? chartMinY =
+        minYVal != null ? (minYVal - yPad).clamp(0.0, double.infinity) : null;
+    final double? chartMaxY = maxYVal != null ? maxYVal + yPad : null;
 
     return Card(
-      color: Color(0xFFEAF1E9),
-      margin: const EdgeInsets.only(bottom: 12),
       child: Padding(
-        padding: const EdgeInsets.all(16.0),
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            SizedBox(
+              width: double.infinity,
+              child: SegmentedButton<String>(
+                showSelectedIcon: false,
+                segments: const [
+                  ButtonSegment(value: 'noise', label: Text('Noise')),
+                  ButtonSegment(value: 'light', label: Text('Light')),
+                  ButtonSegment(value: 'pressure', label: Text('Pressure')),
+                ],
+                selected: {_chartMetric},
+                onSelectionChanged: (selection) {
+                  setState(() => _chartMetric = selection.first);
+                },
+              ),
+            ),
+            const SizedBox(height: 18),
+            if (spots.length < 2)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 28),
+                child: Center(
+                  child: Text(
+                    'Need valid readings across at least 2 days to plot a trend curve.',
+                    textAlign: TextAlign.center,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: colors.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+              )
+            else
+              SizedBox(
+                height: 200,
+                child: LineChart(
+                  LineChartData(
+                    minY: chartMinY,
+                    maxY: chartMaxY,
+                    gridData: FlGridData(
+                      show: true,
+                      drawVerticalLine: false,
+                      getDrawingHorizontalLine: (_) => FlLine(
+                        color: colors.outlineVariant.withValues(alpha: 0.4),
+                        strokeWidth: 1,
+                      ),
+                    ),
+                    borderData: FlBorderData(show: false),
+                    titlesData: FlTitlesData(
+                      topTitles: const AxisTitles(
+                        sideTitles: SideTitles(showTitles: false),
+                      ),
+                      rightTitles: const AxisTitles(
+                        sideTitles: SideTitles(showTitles: false),
+                      ),
+                      leftTitles: AxisTitles(
+                        sideTitles: SideTitles(
+                          showTitles: true,
+                          reservedSize: 44,
+                          getTitlesWidget: (val, _) => Text(
+                            val.toStringAsFixed(0),
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: colors.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                      ),
+                      bottomTitles: AxisTitles(
+                        sideTitles: SideTitles(
+                          showTitles: true,
+                          interval: (filteredSeries.length / 4)
+                              .ceilToDouble()
+                              .clamp(1, 30),
+                          getTitlesWidget: (val, _) {
+                            final idx = val.toInt();
+                            if (idx < 0 || idx >= filteredSeries.length) {
+                              return const SizedBox.shrink();
+                            }
+                            return Padding(
+                              padding: const EdgeInsets.only(top: 6),
+                              child: Text(
+                                DateFormat.Md().format(
+                                  filteredSeries[idx].bucket,
+                                ),
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  color: colors.onSurfaceVariant,
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                    ),
+                    lineTouchData: LineTouchData(
+                      touchTooltipData: LineTouchTooltipData(
+                        getTooltipItems: (touchedSpots) =>
+                            touchedSpots.map((spot) {
+                          final idx = spot.x.toInt();
+                          final label = (idx >= 0 && idx < filteredSeries.length)
+                              ? DateFormat.MMMd()
+                                  .format(filteredSeries[idx].bucket)
+                              : '';
+                          return LineTooltipItem(
+                            '$label\n${spot.y.toStringAsFixed(1)} $unit',
+                            const TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.bold,
+                              fontSize: 12,
+                            ),
+                          );
+                        }).toList(),
+                      ),
+                    ),
+                    lineBarsData: [
+                      LineChartBarData(
+                        spots: spots,
+                        isCurved: true,
+                        preventCurveOverShooting: true,
+                        color: lineColor,
+                        barWidth: 3,
+                        dotData: FlDotData(show: spots.length <= 14),
+                        belowBarData: BarAreaData(
+                          show: true,
+                          color: lineColor.withValues(alpha: 0.14),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMetricForecastCard({
+    required BuildContext context,
+    required String metricKey,
+    required String title,
+    required IconData icon,
+    required MetricSummary summary,
+    required double next,
+    required String trend,
+    required String unit,
+  }) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final trendColor = SensorThresholds.trendColor(
+      metricKey,
+      trend,
+      brightness: theme.brightness,
+    );
+    final trendArrow = SensorThresholds.trendArrow(trend);
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
         child: Column(
           children: [
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Text(
-                  title,
-                  style: TextStyle(
-                    color: Colors.grey[600],
-                  ),
+                Row(
+                  children: [
+                    Icon(icon, size: 18, color: colors.primary),
+                    const SizedBox(width: 8),
+                    Text(
+                      title,
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ],
                 ),
                 Text(
-                  'Forecast: $next $unit',
-                  style: const TextStyle(
-                    fontSize: 12,
+                  'Forecast: ${next.toStringAsFixed(1)} $unit',
+                  style: theme.textTheme.labelMedium?.copyWith(
                     fontWeight: FontWeight.w600,
+                    color: colors.onSurfaceVariant,
                   ),
                 ),
               ],
             ),
-            const SizedBox(height: 8),
+            const SizedBox(height: 10),
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
@@ -571,22 +684,34 @@ class _SensorInsightsScreenState extends State<SensorInsightsScreen> {
                   textBaseline: TextBaseline.alphabetic,
                   children: [
                     Text(
-                      '${summary.average}',
-                      style: TextStyle(
-                        color: Color(0xFF101910),
+                      summary.average.toStringAsFixed(1),
+                      style: theme.textTheme.headlineSmall?.copyWith(
                         fontWeight: FontWeight.bold,
                       ),
                     ),
-                    const SizedBox(width: 4),
-                    Text('avg $unit', style: theme.textTheme.bodySmall),
+                    const SizedBox(width: 6),
+                    Text(
+                      'avg $unit',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: colors.onSurfaceVariant,
+                      ),
+                    ),
                   ],
                 ),
-                Text(
-                  '$trendArrow$trend',
-                  style: TextStyle(
-                    color: trendColor,
-                    fontWeight: FontWeight.bold,
-                    fontSize: 13,
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: trendColor.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Text(
+                    '$trendArrow$trend',
+                    style: TextStyle(
+                      color: trendColor,
+                      fontWeight: FontWeight.bold,
+                      fontSize: 12,
+                    ),
                   ),
                 ),
               ],
@@ -595,8 +720,18 @@ class _SensorInsightsScreenState extends State<SensorInsightsScreen> {
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Text('Min: ${summary.min}', style: theme.textTheme.bodySmall),
-                Text('Max: ${summary.max}', style: theme.textTheme.bodySmall),
+                Text(
+                  'Min: ${summary.min.toStringAsFixed(1)} $unit',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: colors.onSurfaceVariant,
+                  ),
+                ),
+                Text(
+                  'Max: ${summary.max.toStringAsFixed(1)} $unit',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: colors.onSurfaceVariant,
+                  ),
+                ),
               ],
             ),
           ],
@@ -605,24 +740,95 @@ class _SensorInsightsScreenState extends State<SensorInsightsScreen> {
     );
   }
 
-  Widget _buildLinearProgressMetric(
-    String name,
-    double val,
-    double maxBound,
-    String unit,
-    String trend,
-    Color barColor,
-  ) {
+  Widget _buildLocationCard(BuildContext context, LocationGroup loc) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.location_on_rounded, size: 18, color: colors.primary),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    loc.readableAddress,
+                    style: theme.textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.bold,
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                Chip(
+                  visualDensity: VisualDensity.compact,
+                  label: Text(
+                    '${loc.recordCount} ${loc.recordCount == 1 ? "rec" : "recs"}',
+                    style: const TextStyle(fontSize: 11),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            _buildProgressBar(
+              context,
+              metricKey: 'noise',
+              label: 'Noise',
+              val: loc.avgNoise,
+              maxBound: 110.0,
+              unit: 'dB',
+              trend: loc.noiseTrend,
+              color: const Color(0xFF0288D1),
+            ),
+            _buildProgressBar(
+              context,
+              metricKey: 'light',
+              label: 'Light',
+              val: loc.avgLight,
+              maxBound: 5000.0,
+              unit: 'lux',
+              trend: loc.lightTrend,
+              color: const Color(0xFFEF6C00),
+            ),
+            _buildProgressBar(
+              context,
+              metricKey: 'pressure',
+              label: 'Pressure',
+              val: loc.avgPressure,
+              maxBound: 1100.0,
+              unit: 'hPa',
+              trend: loc.pressureTrend,
+              color: const Color(0xFF2E7D32),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildProgressBar(
+    BuildContext context, {
+    required String metricKey,
+    required String label,
+    required double val,
+    required double maxBound,
+    required String unit,
+    required String trend,
+    required Color color,
+  }) {
     final fillPct = (val / maxBound).clamp(0.0, 1.0);
     return Padding(
-      padding: const EdgeInsets.only(bottom: 10.0),
+      padding: const EdgeInsets.only(bottom: 8),
       child: Column(
         children: [
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               Text(
-                '$name: $val $unit',
+                '$label: ${val.toStringAsFixed(1)} $unit',
                 style: const TextStyle(
                   fontSize: 12,
                   fontWeight: FontWeight.w500,
@@ -632,19 +838,26 @@ class _SensorInsightsScreenState extends State<SensorInsightsScreen> {
                 trend,
                 style: TextStyle(
                   fontSize: 11,
-                  color: _getTrendColor(trend),
+                  color: SensorThresholds.trendColor(
+                    metricKey,
+                    trend,
+                    brightness: Theme.of(context).brightness,
+                  ),
                   fontWeight: FontWeight.w600,
                 ),
               ),
             ],
           ),
           const SizedBox(height: 4),
-          LinearProgressIndicator(
-            value: fillPct,
-            backgroundColor: Colors.grey[200],
-            color: barColor,
-            minHeight: 6,
+          ClipRRect(
             borderRadius: BorderRadius.circular(4),
+            child: LinearProgressIndicator(
+              value: fillPct,
+              minHeight: 6,
+              color: color,
+              backgroundColor:
+                  Theme.of(context).colorScheme.surfaceContainerHighest,
+            ),
           ),
         ],
       ),

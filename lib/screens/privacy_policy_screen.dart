@@ -1,6 +1,5 @@
 // lib/screens/privacy_policy_screen.dart
 import 'package:flutter/material.dart';
-import 'package:intl/intl.dart';
 
 class PolicySectionData {
   final String id;
@@ -59,24 +58,13 @@ class _PrivacyPolicyScreenState extends State<PrivacyPolicyScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final String formattedDate = DateFormat(
-      'MMMM dd, yyyy',
-    ).format(DateTime.now());
+    const String formattedDate = 'December 2026';
 
     return Scaffold(
-      backgroundColor: const Color(0xFFF9FBF9),
       appBar: AppBar(
-        backgroundColor: Colors.transparent,
-        title: const Text(
-          'Privacy Policy',
-          style: TextStyle(
-            fontSize: 18,
-            fontWeight: FontWeight.bold,
-            color: Color(0xFF101910),
-          ),
-        ),
+        title: const Text('Privacy Policy'),
         leading: IconButton(
-          icon: const Icon(Icons.arrow_back_ios_new, color: Color(0xFF101910)),
+          icon: const Icon(Icons.arrow_back_ios_new),
           onPressed: () => Navigator.of(context).pop(),
           tooltip: 'Go back',
         ),

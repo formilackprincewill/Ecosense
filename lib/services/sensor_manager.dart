@@ -1,501 +1,474 @@
 // lib/services/sensor_manager.dart
 import 'dart:async';
-import 'dart:math'; // For log function
 import 'dart:convert';
+import 'dart:math';
+import 'package:flutter/foundation.dart';
+import 'package:flutter_sound/flutter_sound.dart';
+import 'package:geolocator/geolocator.dart';
 import 'package:http/http.dart' as http;
-import 'package:flutter/foundation.dart'; // For VoidCallback
-import 'package:sensors_plus/sensors_plus.dart'; // For accelerometer, gyroscope (check for others)
-import 'package:flutter_sound/flutter_sound.dart'; // For microphone
-import 'package:geolocator/geolocator.dart'; // For GPS
-import 'package:permission_handler/permission_handler.dart'; // For permissions
-import '../models/sensor_readings.dart';
 import 'package:light/light.dart';
+import 'package:permission_handler/permission_handler.dart';
+import 'package:sensors_plus/sensors_plus.dart';
+import '../models/sensor_readings.dart';
 
 class SensorManager {
-  StreamSubscription<AccelerometerEvent>? _accelerometerSubscription;
-  StreamSubscription<GyroscopeEvent>? _gyroscopeSubscription;
-  StreamSubscription<int>? _lightEvents;
-  StreamSubscription<BarometerEvent>? _barometerEvent;
-  StreamSubscription<Uint8List>?
-  _audioStreamSubscription; // Subscription for audio stream
-
-  // --- Streams for other sensors ---
+  StreamSubscription<int>? _lightSubscription;
+  StreamSubscription<BarometerEvent>? _barometerSubscription;
   StreamSubscription<Position>? _positionSubscription;
-  final FlutterSoundRecorder _audioRecorder = FlutterSoundRecorder();
-  final StreamController<Uint8List> _audioStreamController =
-      StreamController<Uint8List>.broadcast();
-  // String? _tempAudioFilePath; // Variable to hold the temporary file path
+  StreamSubscription<Uint8List>? _audioStreamSubscription;
+  StreamController<Uint8List>? _audioStreamController;
+  Timer? _uiThrottleTimer;
+  Timer? _durationTimer;
 
-  // --- Current State ---
+  final FlutterSoundRecorder _audioRecorder = FlutterSoundRecorder();
+  bool _recorderOpened = false;
+
+  // --- Current Live State ---
   SensorReadings _currentReadings = SensorReadings.initial();
   SensorReadings get currentReadings => _currentReadings;
+
+  // --- Rolling Window Buffers for Quality Averaging ---
+  final List<double> _pressureSamples = [];
+  final List<double> _noiseSamples = [];
+  final List<int> _lightSamples = [];
+  double? _smoothedDb;
 
   VoidCallback? onReadingsUpdated;
 
   bool _isCapturing = false;
   bool get isCapturing => _isCapturing;
 
-  // --- Error States ---
-  final String _locationErrorMessage = '';
-  final String _microphoneErrorMessage = '';
+  Duration _captureDuration = Duration.zero;
+  Duration get captureDuration => _captureDuration;
+
+  // --- Hardware Availability & Diagnostics ---
+  bool _barometerAvailable = true;
+  bool _lightSensorAvailable = true;
+  bool _microphoneAvailable = true;
+  bool _permissionPermanentlyDenied = false;
+  String _locationErrorMessage = '';
+  String _microphoneErrorMessage = '';
+
+  bool get barometerAvailable => _barometerAvailable;
+  bool get lightSensorAvailable => _lightSensorAvailable;
+  bool get microphoneAvailable => _microphoneAvailable;
+  bool get permissionPermanentlyDenied => _permissionPermanentlyDenied;
   String get locationErrorMessage => _locationErrorMessage;
   String get microphoneErrorMessage => _microphoneErrorMessage;
 
-  SensorManager() {
-    // Listen to the audio stream for noise calculation
-    _audioStreamSubscription = _audioStreamController.stream.listen((buffer) {
-      if (_isCapturing && buffer.isNotEmpty) {
+  int get totalSampleCount => max(
+        _noiseSamples.length,
+        max(_lightSamples.length, _pressureSamples.length),
+      );
 
-        double amplitude = _calculateAmplitude(buffer);
-        // Convert amplitude to dB (rough approximation)
-        // Avoid log(0) by clamping to a small positive value
-        double db = 20 * (log(amplitude.clamp(0.001, 1.0)) / ln10);
-        _updateReadings(
-          noiseLevel: db.clamp(-60, 0),
-        ); // Clamp to reasonable range
-      }
-    });
+  /// Returns an averaged, noise-reduced snapshot of all samples collected during
+  /// the current or most recent capture session.
+  SensorReadings get aggregatedReadings {
+    final avgPressure = _pressureSamples.isEmpty
+        ? _currentReadings.pressure
+        : _pressureSamples.reduce((a, b) => a + b) / _pressureSamples.length;
+    final avgNoise = _noiseSamples.isEmpty
+        ? _currentReadings.noiseLevel
+        : _noiseSamples.reduce((a, b) => a + b) / _noiseSamples.length;
+    final avgLight = _lightSamples.isEmpty
+        ? _currentReadings.lightIntensity
+        : (_lightSamples.reduce((a, b) => a + b) / _lightSamples.length).round();
+
+    return _currentReadings.copyWith(
+      pressure: avgPressure != null
+          ? double.parse(avgPressure.toStringAsFixed(2))
+          : null,
+      noiseLevel: avgNoise != null
+          ? double.parse(avgNoise.toStringAsFixed(2))
+          : null,
+      lightIntensity: avgLight,
+      sampleCount: max(1, totalSampleCount),
+      timestamp: DateTime.now().toUtc(),
+    );
   }
 
-  // Helper method to calculate amplitude from audio buffer
-  double _calculateAmplitude(Uint8List buffer) {
-    if (buffer.isEmpty) return 0.0;
-    int sum = 0;
-    for (int i = 0; i < buffer.length; i++) {
-      sum += buffer[i].abs();
+  bool _dirty = false;
+
+  /// Computes approximate Sound Pressure Level (dB SPL) from raw 16-bit signed
+  /// little-endian PCM bytes using RMS amplitude and a standard mobile calibration offset.
+  @visibleForTesting
+  static double calculateDecibelsFromPcm16(
+    Uint8List buffer, {
+    double calibrationOffsetDb = 95.0,
+  }) {
+    final sampleCount = buffer.length ~/ 2;
+    if (sampleCount == 0) return 20.0;
+
+    final byteData = ByteData.sublistView(buffer);
+    double sumSquares = 0.0;
+    for (int i = 0; i < sampleCount; i++) {
+      final sample = byteData.getInt16(i * 2, Endian.little);
+      final normalized = sample / 32768.0;
+      sumSquares += normalized * normalized;
     }
-    // Normalize to 0.0 - 1.0. Clamp to prevent values > 1.0.
-    return (sum / buffer.length / 255.0).clamp(0.0, 1.0);
+
+    final rms = sqrt(sumSquares / sampleCount).clamp(1e-6, 1.0);
+    final dbfs = 20.0 * (log(rms) / ln10); // negative value in [-120, 0]
+    final dbSpl = dbfs + calibrationOffsetDb;
+    return dbSpl.clamp(20.0, 125.0);
   }
 
-  // Update the current readings and notify listeners
   void _updateReadings({
     int? lightIntensity,
     double? noiseLevel,
     double? pressure,
-    double? temperature,
-    double? accX,
-    double? accY,
-    double? accZ,
-    double? gyroX,
-    double? gyroY,
-    double? gyroZ,
     double? latitude,
     double? longitude,
     double? altitude,
-    DateTime? timestamp,
+    double? gpsAccuracy,
   }) {
     _currentReadings = _currentReadings.copyWith(
       lightIntensity: lightIntensity,
       noiseLevel: noiseLevel,
       pressure: pressure,
-      temperature: temperature,
-      accX: accX,
-      accY: accY,
-      accZ: accZ,
-      gyroX: gyroX,
-      gyroY: gyroY,
-      gyroZ: gyroZ,
       latitude: latitude,
       longitude: longitude,
       altitude: altitude,
-      timestamp: timestamp ?? DateTime.now(),
+      gpsAccuracy: gpsAccuracy,
+      sampleCount: totalSampleCount,
+      timestamp: DateTime.now(),
     );
-    onReadingsUpdated?.call(); // Notify UI/provider
+    _dirty = true;
   }
 
-  /// Starts listening to configured sensors.
-  Future<void> startCapturing() async {
-    if (_isCapturing) return;
+  /// Starts capturing from GPS, microphone (PCM16 RMS), light sensor, and barometer.
+  /// Returns `true` if capture started, `false` if required permissions were denied.
+  Future<bool> startCapturing() async {
+    if (_isCapturing) return true;
 
-    // --- CRITICAL FIX: Get a writable temporary directory ---
-    try {
-      // Get the temporary directory provided by the OS
-      // final tempDir = await getTemporaryDirectory();
-      // Define a unique filename for the temporary recording
-      // _tempAudioFilePath =
-      //     '${tempDir.path}/ecosense_temp_recording.aac'; // Or .m4a
-      // if (kDebugMode) {
-      //   print(
-      //     "DEBUG SensorManager: Using temporary audio file path: $_tempAudioFilePath",
-      //   );
-      // }
-    } catch (e) {
-      if (kDebugMode) {
-        print(
-          "ERROR SensorManager: Failed to get temporary directory for audio recording: $e",
-        );
-      }
-      // Handle error appropriately - maybe disable noise level recording
-      // _tempAudioFilePath = null; // Indicate failure to get path
-      // You could show a snackbar or set an error state
-      // return; // Or throw an error to prevent starting capture
-    }
+    _locationErrorMessage = '';
+    _microphoneErrorMessage = '';
+    _permissionPermanentlyDenied = false;
 
-    // Request necessary permissions
-    bool locationEnabled = await _requestLocationPermission();
-    bool micEnabled = await _requestMicrophonePermission();
-    // Sensors (ALS, Barometer, Accel, Gyro) usually don't require explicit permission beyond general sensor access.
-    // But it's good practice to check.
+    final locationEnabled = await _requestLocationPermission();
+    final micEnabled = await _requestMicrophonePermission();
 
-    if (!locationEnabled || !micEnabled) {
-      // Handle permission denial appropriately in your app
-      // e.g., throw an exception or call an error callback
-      if (kDebugMode) {
-        print("SensorManager: Required permissions denied.");
-      }
-      return;
+    if (!locationEnabled) {
+      onReadingsUpdated?.call();
+      return false;
     }
 
     _isCapturing = true;
-    // Reset readings to initial state with current timestamp
+    _captureDuration = Duration.zero;
+    _pressureSamples.clear();
+    _noiseSamples.clear();
+    _lightSamples.clear();
+    _smoothedDb = null;
+    _barometerAvailable = true;
+    _lightSensorAvailable = true;
+    _microphoneAvailable = micEnabled;
     _currentReadings = SensorReadings.initial();
 
-    // --- Start Accelerometer ---
+    // Throttle UI redraws to 4 Hz to prevent excessive rebuilds & battery drain
+    _uiThrottleTimer?.cancel();
+    _uiThrottleTimer = Timer.periodic(const Duration(milliseconds: 250), (_) {
+      if (_dirty) {
+        _dirty = false;
+        onReadingsUpdated?.call();
+      }
+    });
+
+    _durationTimer?.cancel();
+    _durationTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (_isCapturing) {
+        _captureDuration += const Duration(seconds: 1);
+        onReadingsUpdated?.call();
+      }
+    });
+
+    // --- 1. Barometer (Atmospheric Pressure in hPa) ---
     try {
-      _accelerometerSubscription = accelerometerEventStream().listen((
-        AccelerometerEvent event,
-      ) {
-        if (_isCapturing) {
-          if (kDebugMode) {
-            print("Accel: ${event.x}, ${event.y}, ${event.z}");
+      _barometerSubscription = barometerEventStream().listen(
+        (BarometerEvent event) {
+          if (!_isCapturing) return;
+          if (event.pressure > 300 && event.pressure < 1200) {
+            _pressureSamples.add(event.pressure);
+            _updateReadings(pressure: event.pressure);
           }
-          _updateReadings(accX: event.x, accY: event.y, accZ: event.z);
-        }
-      });
-    } catch (e) {
-      // handle accelerometer erro
+        },
+        onError: (_) {
+          _barometerAvailable = false;
+          _dirty = true;
+        },
+        cancelOnError: true,
+      );
+    } catch (_) {
+      _barometerAvailable = false;
     }
 
-    // --- Start Gyroscope ---
+    // --- 2. Ambient Light Sensor (lux) ---
     try {
-      _gyroscopeSubscription = gyroscopeEventStream().listen((
-        GyroscopeEvent event,
-      ) {
-        if (_isCapturing) {
-          // print("Gyro: ${event.x}, ${event.y}, ${event.z}");
-          _updateReadings(gyroX: event.x, gyroY: event.y, gyroZ: event.z);
-        }
-      });
-    } catch (e) {
-      // handle gyroscope erro
+      _lightSubscription = Light().lightSensorStream.listen(
+        (int luxValue) {
+          if (!_isCapturing) return;
+          if (luxValue >= 0) {
+            _lightSamples.add(luxValue);
+            _updateReadings(lightIntensity: luxValue);
+          }
+        },
+        onError: (_) {
+          _lightSensorAvailable = false;
+          _dirty = true;
+        },
+        cancelOnError: true,
+      );
+    } catch (_) {
+      _lightSensorAvailable = false;
     }
 
-    // --- Start barometer ---
+    // --- 3. Microphone (PCM16 RMS dB SPL) with fresh reusable StreamController ---
+    if (micEnabled) {
+      await _startMicrophoneStream();
+    }
+
+    // --- 4. GPS Location (Immediate last-known + fresh fix + continuous stream) ---
+    await _startLocationTracking();
+
+    onReadingsUpdated?.call();
+    return true;
+  }
+
+  Future<void> _startMicrophoneStream() async {
     try {
-      _barometerEvent = barometerEventStream().listen((BarometerEvent event) {
-        if (_isCapturing) {
-          // print("Accel: ${event.x}, ${event.y}, ${event.z}");
-          _updateReadings(pressure: event.pressure);
-        }
+      await _audioStreamSubscription?.cancel();
+      await _audioStreamController?.close();
+
+      _audioStreamController = StreamController<Uint8List>.broadcast();
+      _audioStreamSubscription = _audioStreamController!.stream.listen((buffer) {
+        if (!_isCapturing || buffer.isEmpty) return;
+        final rawDb = calculateDecibelsFromPcm16(buffer);
+        // Exponential moving average for smooth meter reading
+        _smoothedDb = _smoothedDb == null
+            ? rawDb
+            : (_smoothedDb! * 0.65) + (rawDb * 0.35);
+        _noiseSamples.add(_smoothedDb!);
+        _updateReadings(noiseLevel: _smoothedDb);
       });
-    } catch (e) {
-      // handle barometer erro
-    }
 
-    // --- Attempt to Start Light Sensor (CHECK sensors_plus docs) ---
-
-    try {
-      _lightEvents = Light().lightSensorStream.listen((luxValue) {
-        if (_isCapturing) {
-          _updateReadings(lightIntensity: luxValue);
-        }
-      });
-    } catch (e) {
-      // handle light sensor erro
-    }
-
-    // --- Start Microphone for Noise ---
-    // if (_tempAudioFilePath != null) {
-      try {
-        if (kDebugMode) {
-          print("DEBUG SensorManager: Attempting to open audio recorder...");
-        }
+      if (!_recorderOpened) {
         await _audioRecorder.openRecorder();
-
-        if (kDebugMode) {
-          print("DEBUG SensorManager: Audio recorder session opened.");
-        }
-        await _audioRecorder.setSubscriptionDuration(
-          const Duration(milliseconds: 100),
-        );
-        if (kDebugMode) {
-          print("DEBUG SensorManager: Audio subscription duration set.");
-        }
-
-        await _audioRecorder.startRecorder(
-          toStream: _audioStreamController
-              .sink, // Specify the codec (AAC is common and efficient)
-          codec: Codec.aacADTS, // Or Codec.opusOGG, Codec.mp3, etc.
-          // Provide the path to the temporary file
-          // toFile: _tempAudioFilePath,
-        );
-
-        if (kDebugMode) {
-          print(
-            "SensorManager: Microphone recorder started successfully (toStream).",
-          );
-        }
-      } catch (e) {
-        // Handle microphone error
-        if (kDebugMode) {
-          print("ERROR SensorManager: Failed to start microphone recorder: $e");
-        }
-        // Handle microphone error - maybe set _tempAudioFilePath to null and disable noise level
-        // _tempAudioFilePath = null;
-        // Optionally, show an error message to the user
+        _recorderOpened = true;
       }
-    // } else {
-    //   if (kDebugMode) {
-    //     print(
-    //       "WARNING SensorManager: Skipping microphone recording due to missing temporary file path.",
-    //     );
-    //   }
-    //   // Optionally, show a warning message to the user
-    // }
 
-    // --- Start GPS Location ---
-    try {
-      // Get initial location
-      // Position initialPosition = await Geolocator.getCurrentPosition(
-      //   locationSettings: LocationSettings(
-      //     accuracy: LocationAccuracy.high,
-      //     distanceFilter: 10, // Update every 10 meters
-      //   ),
-      // );
-      // if (_isCapturing) {
-      //   _updateReadings(
-      //     latitude: initialPosition.latitude,
-      //     longitude: initialPosition.longitude,
-      //     altitude: initialPosition.altitude,
-      //   );
-      // }
+      await _audioRecorder.setSubscriptionDuration(
+        const Duration(milliseconds: 200),
+      );
 
-      // Listen for continuous location updates
-      _positionSubscription =
-          Geolocator.getPositionStream(
-            locationSettings: LocationSettings(
-              accuracy: LocationAccuracy.high,
-              distanceFilter: 10,
-              timeLimit: const Duration(minutes: 10),
-            ),
-          ).listen(
-            (Position position) {
-              if (_isCapturing) {
-                if (kDebugMode) {
-                  print(
-                    "GPS: Lat ${position.latitude}, Lng ${position.longitude}",
-                  );
-                }
-                _updateReadings(
-                  latitude: position.latitude,
-                  longitude: position.longitude,
-                  altitude: position.altitude,
-                );
-              }
-            },
-            onError: (error) {
-              // --- IMPROVED ERROR HANDLING ---
-              if (kDebugMode) {
-                print("ERROR SensorManager: GPS Stream Error: $error");
-              }
-              // Check the type of error
-              if (error is LocationServiceDisabledException) {
-                if (kDebugMode) {
-                  print(
-                    "ERROR SensorManager: Location service was disabled during streaming.",
-                  );
-                }
-                // Inform user to re-enable location services
-                // onLocationError?.call('Location service was disabled. Please re-enable it.');
-              } else if (error is PermissionDeniedException) {
-                if (kDebugMode) {
-                  print(
-                    "ERROR SensorManager: Location permission was denied during streaming.",
-                  );
-                }
-                // Inform user to grant permission
-                // onLocationError?.call('Location permission was denied during streaming.');
-              } else {
-                if (kDebugMode) {
-                  print(
-                    "ERROR SensorManager: Unexpected GPS stream error: $error",
-                  );
-                }
-                // onLocationError?.call('An unexpected error occurred with GPS: $error');
-              }
-              // --- END OF IMPROVED ERROR HANDLING ---
-            },
-          );
-      if (kDebugMode) {
-        print("SensorManager: GPS listener started.");
-      }
+      await _audioRecorder.startRecorder(
+        toStream: _audioStreamController!.sink,
+        codec: Codec.pcm16,
+        numChannels: 1,
+        sampleRate: 16000,
+      );
     } catch (e) {
+      _microphoneAvailable = false;
+      _microphoneErrorMessage = 'Unable to start microphone sensor.';
       if (kDebugMode) {
-        print("Erro is : $e");
+        debugPrint('SensorManager microphone error: $e');
       }
     }
   }
 
-  /// Stops listening to all sensors and cleans up resources.
+  Future<void> _startLocationTracking() async {
+    // 1. Instant last-known position so stationary users don't see (0, 0)
+    try {
+      final lastKnown = await Geolocator.getLastKnownPosition();
+      if (_isCapturing && lastKnown != null) {
+        _updateReadings(
+          latitude: lastKnown.latitude,
+          longitude: lastKnown.longitude,
+          altitude: lastKnown.altitude,
+          gpsAccuracy: lastKnown.accuracy,
+        );
+      }
+    } catch (_) {}
+
+    // 2. Active high-accuracy fix (works even when user is standing still)
+    unawaited(
+      Geolocator.getCurrentPosition(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.high,
+          timeLimit: Duration(seconds: 12),
+        ),
+      ).then((pos) {
+        if (_isCapturing) {
+          _updateReadings(
+            latitude: pos.latitude,
+            longitude: pos.longitude,
+            altitude: pos.altitude,
+            gpsAccuracy: pos.accuracy,
+          );
+        }
+      }).catchError((_) {}),
+    );
+
+    // 3. Continuous refinement stream
+    try {
+      _positionSubscription = Geolocator.getPositionStream(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.high,
+          distanceFilter: 5,
+        ),
+      ).listen(
+        (Position position) {
+          if (!_isCapturing) return;
+          _updateReadings(
+            latitude: position.latitude,
+            longitude: position.longitude,
+            altitude: position.altitude,
+            gpsAccuracy: position.accuracy,
+          );
+        },
+        onError: (error) {
+          if (error is LocationServiceDisabledException) {
+            _locationErrorMessage =
+                'Location services were disabled. Please enable GPS.';
+          } else if (error is PermissionDeniedException) {
+            _locationErrorMessage = 'Location permission was denied.';
+          } else {
+            _locationErrorMessage = 'Unable to update GPS location.';
+          }
+          _dirty = true;
+        },
+      );
+    } catch (_) {
+      _locationErrorMessage = 'GPS stream unavailable.';
+    }
+  }
+
+  /// Stops all active sensors cleanly and preserves aggregated readings for review/submission.
   Future<void> stopCapturing() async {
     if (!_isCapturing) return;
 
     _isCapturing = false;
+    _uiThrottleTimer?.cancel();
+    _uiThrottleTimer = null;
+    _durationTimer?.cancel();
+    _durationTimer = null;
 
-    // Cancel all subscriptions
-    await _accelerometerSubscription?.cancel();
-    await _gyroscopeSubscription?.cancel();
-    await _barometerEvent?.cancel();
-    await _lightEvents?.cancel();
+    await _barometerSubscription?.cancel();
+    await _lightSubscription?.cancel();
     await _positionSubscription?.cancel();
-    await _audioStreamSubscription
-        ?.cancel(); // Cancel audio stream subscription
+    await _audioStreamSubscription?.cancel();
 
-    _accelerometerSubscription = null;
-    _gyroscopeSubscription = null;
-    _barometerEvent = null;
-    _lightEvents = null;
+    _barometerSubscription = null;
+    _lightSubscription = null;
     _positionSubscription = null;
-    _audioStreamSubscription = null; // Nullify audio stream subscription
+    _audioStreamSubscription = null;
 
-    // Stop and close audio recorder
     try {
       if (_audioRecorder.isRecording) {
         await _audioRecorder.stopRecorder();
-        if (kDebugMode) {
-          print("DEBUG SensorManager: Audio recorder stopped.");
+      }
+      if (_recorderOpened) {
+        await _audioRecorder.closeRecorder();
+        _recorderOpened = false;
+      }
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint('SensorManager stop recorder error: $e');
+      }
+    }
+
+    await _audioStreamController?.close();
+    _audioStreamController = null;
+
+    // Snap currentReadings to aggregated values for review before submit
+    _currentReadings = aggregatedReadings;
+    onReadingsUpdated?.call();
+  }
+
+  /// Clears captured readings after discarding or submitting.
+  void resetSession() {
+    _pressureSamples.clear();
+    _noiseSamples.clear();
+    _lightSamples.clear();
+    _smoothedDb = null;
+    _captureDuration = Duration.zero;
+    _currentReadings = SensorReadings.initial();
+    onReadingsUpdated?.call();
+  }
+
+  /// Reverse-geocodes coordinates via OpenStreetMap Nominatim with generic app User-Agent.
+  Future<String> getCityFromOSM(double lat, double lon) async {
+    final url = Uri.parse(
+      'https://nominatim.openstreetmap.org/reverse?format=json&lat=$lat&lon=$lon&zoom=12&addressdetails=1',
+    );
+
+    try {
+      final response = await http.get(
+        url,
+        headers: const {'User-Agent': 'EcoSense-Mobile/1.0 (environmental-sensing-app)'},
+      );
+
+      if (response.statusCode == 200) {
+        final data = json.decode(response.body) as Map<String, dynamic>;
+        final address = data['address'] as Map<String, dynamic>?;
+        if (address != null) {
+          return (address['city'] ??
+                  address['town'] ??
+                  address['village'] ??
+                  address['suburb'] ??
+                  address['state'] ??
+                  'Unknown Location')
+              .toString();
         }
       }
-      await _audioRecorder.closeRecorder();
-      if (kDebugMode) {
-        print("DEBUG SensorManager: Audio recorder session closed.");
-      }
-
-      // --- OPTIONAL: Clean up the temporary audio file ---
-      // if (_tempAudioFilePath != null) {
-      //   final tempFile = File(_tempAudioFilePath!);
-      //   if (await tempFile.exists()) {
-      //     await tempFile.delete();
-      //     if (kDebugMode) {
-      //       print(
-      //         "DEBUG SensorManager: Temporary audio file deleted: $_tempAudioFilePath",
-      //       );
-      //     }
-      //   }
-      //   _tempAudioFilePath = null; // Reset the path
-      // }
-    } catch (e) {
-      // handle audio recording errors
-      if (kDebugMode) {
-        print(
-          "ERROR SensorManager: Error stopping/closing microphone recorder: $e",
-        );
-      }
-    }
-
-    // Close the audio stream controller
-    await _audioStreamController.close();
-    if (kDebugMode) {
-      print("SensorManager: All sensor capture stopped.");
+      return 'Unknown Location';
+    } catch (_) {
+      return 'Unknown Location';
     }
   }
-
-
-Future<String> getCityFromOSM(double lat, double lon) async {
-  // 1. Define the URL
-  // IMPORTANT: Nominatim requires a User-Agent header to identify your app
-  final url = Uri.parse(
-    'https://nominatim.openstreetmap.org/reverse?format=json&lat=$lat&lon=$lon&zoom=10&addressdetails=1'
-  );
-
-  try {
-    final response = await http.get(url, headers: {
-      'User-Agent': 'Ecosense/1.0 (formilackprincewill@gmail.com)' 
-    });
-
-    if (response.statusCode == 200) {
-      final data = json.decode(response.statusCode == 200 ? response.body : '');
-      
-      // 2. Extract city/town/village (OSM uses different tags based on size)
-      Map<String, dynamic> address = data['address'];
-      
-      return address['city'] ?? 
-             address['town'] ?? 
-             address['village'] ?? 
-             "Unknown Location";
-    } else {
-      return "Error: ${response.reasonPhrase}";
-    }
-  } catch (e) {
-    return "Failed to connect: $e";
-  }
-}
-  
-  // --- Permission Handling ---
 
   Future<bool> _requestLocationPermission() async {
-    bool serviceEnabled;
-    LocationPermission permission;
-
-    // --- 1. Check if Location Services are enabled on the device ---
-    serviceEnabled = await Geolocator.isLocationServiceEnabled();
+    final serviceEnabled = await Geolocator.isLocationServiceEnabled();
     if (!serviceEnabled) {
-      if (kDebugMode) {
-        print(
-          'ERROR SensorManager: Location services are disabled on the device.',
-        );
-      }
+      _locationErrorMessage =
+          'Location services are turned off. Please enable GPS in your device settings.';
       return false;
     }
 
-    permission = await Geolocator.checkPermission();
+    var permission = await Geolocator.checkPermission();
     if (permission == LocationPermission.denied) {
       permission = await Geolocator.requestPermission();
       if (permission == LocationPermission.denied) {
+        _locationErrorMessage =
+            'Location permission is required to tag environmental readings.';
         return false;
       }
     }
 
     if (permission == LocationPermission.deniedForever) {
+      _permissionPermanentlyDenied = true;
+      _locationErrorMessage =
+          'Location permission is permanently denied. Enable it in App Settings.';
       return false;
     }
 
-    // --- 5. Permission granted (fine/coarse) ---
-    if (permission == LocationPermission.always ||
-        permission == LocationPermission.whileInUse) {
-      if (kDebugMode) {
-        print(
-          'DEBUG SensorManager: Location permission granted ($permission).',
-        );
-      }
-      return true;
-    }
-    // --- 6. Fallback (shouldn't happen, but good to be safe) ---
-    if (kDebugMode) {
-      print(
-        'WARNING SensorManager: Unexpected location permission state: $permission',
-      );
+    return permission == LocationPermission.always ||
+        permission == LocationPermission.whileInUse;
+  }
+
+  Future<bool> _requestMicrophonePermission() async {
+    final status = await Permission.microphone.request();
+    if (status.isGranted) return true;
+    if (status.isPermanentlyDenied) {
+      _permissionPermanentlyDenied = true;
+      _microphoneErrorMessage =
+          'Microphone permission is permanently denied. Noise capture is disabled.';
+    } else {
+      _microphoneErrorMessage =
+          'Microphone permission was denied. Noise capture is disabled.';
     }
     return false;
   }
 
-  Future<bool> _requestMicrophonePermission() async {
-    // Use permission_handler for robust permission request
-    var status = await Permission.microphone.request();
-    bool granted = status == PermissionStatus.granted;
-    if (granted) {
-    } else {
-      if (kDebugMode) {
-        print("microphone permission granted");
-      }
-    }
-    return granted;
-  }
-
-  // Ensure resources are cleaned up if the manager is disposed
-  void dispose() async {
-    await stopCapturing();
-    // _audioRecorder should be closed in stopCapturing
+  void dispose() {
+    unawaited(stopCapturing());
   }
 }

@@ -1,221 +1,201 @@
-// settings_screen.dart
+import 'package:ecosense/providers/theme_provider.dart';
+import 'package:ecosense/screens/data_export_screen.dart';
 import 'package:ecosense/screens/privacy_policy_screen.dart';
 import 'package:ecosense/screens/settingsStuff/change_password.dart';
 import 'package:ecosense/screens/terms_of_service_screen.dart';
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
 
-class SettingsScreen extends StatefulWidget {
+class SettingsScreen extends StatelessWidget {
   const SettingsScreen({super.key});
 
   @override
-  State<SettingsScreen> createState() => _SettingsScreenState();
-}
-
-class _SettingsScreenState extends State<SettingsScreen> {
-  // Example settings state
-  bool _notificationsEnabled = true;
-
-  void _toggleNotifications(bool value) {
-    setState(() {
-      _notificationsEnabled = value;
-      // TODO: Save preference
-    });
-  }
-
-  @override
   Widget build(BuildContext context) {
+    final themeProvider = context.watch<ThemeProvider>();
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+
     return Scaffold(
-      backgroundColor: const Color(0xFFF9FBF9),
       appBar: AppBar(
-        backgroundColor: Colors.transparent,
-        elevation: 0,
-        title: const Text(
-          'Settings',
-          style: TextStyle(
-            fontSize: 18,
-            fontWeight: FontWeight.bold,
-            color: Color(0xFF101910),
+        title: const Text('Settings'),
+        leading: Navigator.of(context).canPop()
+            ? IconButton(
+                icon: const Icon(Icons.arrow_back_ios_new),
+                onPressed: () => Navigator.of(context).pop(),
+              )
+            : null,
+      ),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          // --- Appearance ---
+          _sectionHeader(context, 'Appearance'),
+          const SizedBox(height: 8),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Theme Mode',
+                    style: theme.textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    width: double.infinity,
+                    child: SegmentedButton<ThemeMode>(
+                      segments: const [
+                        ButtonSegment(
+                          value: ThemeMode.system,
+                          label: Text('System'),
+                          icon: Icon(Icons.brightness_auto_rounded, size: 18),
+                        ),
+                        ButtonSegment(
+                          value: ThemeMode.light,
+                          label: Text('Light'),
+                          icon: Icon(Icons.light_mode_outlined, size: 18),
+                        ),
+                        ButtonSegment(
+                          value: ThemeMode.dark,
+                          label: Text('Dark'),
+                          icon: Icon(Icons.dark_mode_outlined, size: 18),
+                        ),
+                      ],
+                      selected: {themeProvider.themeMode},
+                      onSelectionChanged: (selected) {
+                        themeProvider.setThemeMode(selected.first);
+                      },
+                    ),
+                  ),
+                ],
+              ),
+            ),
           ),
-        ),
-        leading: IconButton(
-          icon: const Icon(Icons.arrow_back_ios_new, color: Color(0xFF101910)),
-          onPressed: () => Navigator.of(context).pop(),
-        ),
+          const SizedBox(height: 20),
+
+          // --- General ---
+          _sectionHeader(context, 'Preferences'),
+          const SizedBox(height: 8),
+          Card(
+            child: SwitchListTile(
+              title: const Text('Notifications'),
+              subtitle: const Text('Alerts for sync status and milestones'),
+              secondary: Icon(Icons.notifications_outlined, color: colors.primary),
+              value: themeProvider.notificationsEnabled,
+              onChanged: (value) =>
+                  themeProvider.setNotificationsEnabled(value),
+            ),
+          ),
+          const SizedBox(height: 20),
+
+          // --- Data & Account ---
+          _sectionHeader(context, 'Account & Data'),
+          const SizedBox(height: 8),
+          Card(
+            child: Column(
+              children: [
+                ListTile(
+                  leading: Icon(Icons.download_outlined, color: colors.primary),
+                  title: const Text('Export Environmental Data'),
+                  subtitle: const Text('Download readings as CSV or JSON'),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: () {
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (_) => const DataExportScreen(),
+                      ),
+                    );
+                  },
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: Icon(Icons.lock_outline, color: colors.primary),
+                  title: const Text('Change Password'),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: () {
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(builder: (_) => const Changepassword()),
+                    );
+                  },
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 20),
+
+          // --- Legal & About ---
+          _sectionHeader(context, 'Legal & About'),
+          const SizedBox(height: 8),
+          Card(
+            child: Column(
+              children: [
+                ListTile(
+                  leading:
+                      Icon(Icons.privacy_tip_outlined, color: colors.primary),
+                  title: const Text('Privacy Policy'),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: () {
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (_) => const PrivacyPolicyScreen(),
+                      ),
+                    );
+                  },
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading:
+                      Icon(Icons.description_outlined, color: colors.primary),
+                  title: const Text('Terms of Service'),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: () {
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (_) => const TermsOfServiceScreen(),
+                      ),
+                    );
+                  },
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: Icon(Icons.info_outline, color: colors.primary),
+                  title: const Text('About EcoSense'),
+                  subtitle: const Text('Version 1.0.0'),
+                  onTap: () {
+                    showAboutDialog(
+                      context: context,
+                      applicationName: 'EcoSense',
+                      applicationVersion: '1.0.0',
+                      applicationLegalese:
+                          '© 2026 EcoSense BTech Project — Crowdsourced Environmental Sensing.',
+                    );
+                  },
+                ),
+              ],
+            ),
+          ),
+        ],
       ),
-      body: SingleChildScrollView(
-        padding: const EdgeInsets.all(16.0),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              'General',
-              style: TextStyle(
-                fontSize: 18,
-                fontWeight: FontWeight.bold,
-                color: Color(0xFF5C8E57),
-              ),
-            ),
-            const SizedBox(height: 12),
-            _buildSettingsToggle(
-              title: "Notifications",
-              value: _notificationsEnabled,
-              onChanged: _toggleNotifications,
-            ),
-
-            const SizedBox(height: 24),
-
-            const Text(
-              'Account',
-              style: TextStyle(
-                fontSize: 18,
-                fontWeight: FontWeight.bold,
-                color: Color(0xFF5C8E57),
-              ),
-            ),
-            const SizedBox(height: 12),
-            _buildSettingsButton(
-              title: "Change Password",
-              icon: Icons.lock_outline,
-              onTap: () {
-                Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                    builder: (context) => const Changepassword(),
-                  ),
-                );
-              },
-            ),
-            const SizedBox(height: 8),
-            _buildSettingsButton(
-              title: "Privacy Policy",
-              icon: Icons.privacy_tip_outlined,
-              onTap: () {
-                // Open Privacy Policy URL
-                Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                    builder: (context) => const PrivacyPolicyScreen(),
-                  ),
-                );
-              },
-            ),
-            const SizedBox(height: 8),
-            _buildSettingsButton(
-              title: "Terms of Service",
-              icon: Icons.description_outlined,
-              onTap: () {
-                // Open Terms of Service URL
-                Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                    builder: (context) => const TermsOfServiceScreen(),
-                  ),
-                );
-              },
-            ),
-            const SizedBox(height: 24),
-
-            const Text(
-              'About',
-              style: TextStyle(
-                fontSize: 18,
-                fontWeight: FontWeight.bold,
-                color: Color(0xFF5C8E57),
-              ),
-            ),
-            const SizedBox(height: 12),
-            _buildSettingsButton(
-              title: "Version 1.0.0",
-              icon: Icons.info_outline,
-              onTap: () {
-                // Show app info/version details
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('EcoSense v1.0.0')),
-                );
-              },
-            ),
-          ],
-        ),
-      ),
-      // persistentFooterButtons: [
-      //   Container(
-      //     padding: const EdgeInsets.all(16.0),
-      //     child: Center(
-      //       child: Text(
-      //         '© 2026 EcoSense. All rights reserved.',
-      //         style: TextStyle(fontSize: 12, color: Colors.grey[600]),
-      //       ),
-      //     ),
-      //   ),
-      // ],
     );
   }
 
-  Widget _buildSettingsToggle({
-    required String title,
-    required bool value,
-    required ValueChanged<bool> onChanged,
-    String? subtitle,
-  }) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Text(
-              title,
-              style: const TextStyle(fontSize: 16, color: Color(0xFF101910)),
+  Widget _sectionHeader(BuildContext context, String title) {
+    return Padding(
+      padding: const EdgeInsets.only(left: 4),
+      child: Text(
+        title,
+        style: Theme.of(context).textTheme.titleSmall?.copyWith(
+              color: Theme.of(context).colorScheme.primary,
+              fontWeight: FontWeight.bold,
+              letterSpacing: 0.4,
             ),
-            Switch(
-              value: value,
-              onChanged: onChanged,
-              activeThumbColor: const Color(0xFF2E7D32),
-            ),
-          ],
-        ),
-        if (subtitle != null)
-          Padding(
-            padding: const EdgeInsets.only(left: 0.0, top: 4.0),
-            child: Text(
-              subtitle,
-              style: const TextStyle(fontSize: 14, color: Color(0xFF5C8E57)),
-            ),
-          ),
-      ],
-    );
-  }
-
-  Widget _buildSettingsButton({
-    required String title,
-    required IconData icon,
-    required VoidCallback onTap,
-  }) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.symmetric(vertical: 12.0),
-        decoration: const BoxDecoration(
-          border: Border(
-            bottom: BorderSide(color: Color(0xFFEAF1E9), width: 1.0),
-          ),
-        ),
-        child: Row(
-          children: [
-            Icon(icon, color: const Color(0xFF5C8E57)),
-            const SizedBox(width: 16),
-            Text(
-              title,
-              style: const TextStyle(fontSize: 16, color: Color(0xFF101910)),
-            ),
-            const Spacer(),
-            const Icon(
-              Icons.arrow_forward_ios,
-              size: 16,
-              color: Color(0xFF5C8E57),
-            ),
-          ],
-        ),
       ),
     );
   }

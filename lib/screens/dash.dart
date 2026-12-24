@@ -1,89 +1,523 @@
 import 'package:ecosense/models/data_point.dart';
+import 'package:ecosense/providers/auth_provider.dart';
+import 'package:ecosense/providers/sensor_provider.dart';
 import 'package:ecosense/screens/data_export_screen.dart';
 import 'package:ecosense/screens/map.dart';
 import 'package:ecosense/screens/sensor_reading.dart';
+import 'package:ecosense/screens/settingsStuff/settings.dart';
 import 'package:ecosense/services/data_service.dart';
+import 'package:ecosense/utils/sensor_thresholds.dart';
 import 'package:flutter/material.dart';
-import 'package:ecosense/providers/auth_provider.dart';
+import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 
-class HomePage extends StatelessWidget {
-  const HomePage({super.key});
+class HomePage extends StatefulWidget {
+  final VoidCallback? onOpenMap;
+
+  const HomePage({super.key, this.onOpenMap});
+
+  @override
+  State<HomePage> createState() => _HomePageState();
+}
+
+class _HomePageState extends State<HomePage> {
+  final DataService _dataService = DataService();
+  DataPoint? _latestPoint;
+  List<DataPoint> _recentContributions = [];
+  bool _isLoadingData = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadDashboardData();
+  }
+
+  Future<void> _loadDashboardData() async {
+    setState(() => _isLoadingData = true);
+    final results = await Future.wait([
+      _dataService.fetchMostRecentGlobalDataPoint(),
+      _dataService.fetchLatestGlobalData(limit: 15),
+    ]);
+    if (!mounted) return;
+    setState(() {
+      _latestPoint = results[0] as DataPoint?;
+      _recentContributions = results[1] as List<DataPoint>;
+      _isLoadingData = false;
+    });
+  }
+
+  Future<void> _handleRefresh() async {
+    final authProvider = context.read<AuthProvider>();
+    await Future.wait([
+      _loadDashboardData(),
+      authProvider.refreshUserProfileAndHistory(),
+    ]);
+  }
+
+  Future<void> _openScanPage() async {
+    final submitted = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(builder: (_) => const LiveSensorReadingsPage()),
+    );
+    if (submitted == true && mounted) {
+      await _handleRefresh();
+    }
+  }
+
+  void _openMap() {
+    if (widget.onOpenMap != null) {
+      widget.onOpenMap!();
+    } else {
+      Navigator.of(context).push(
+        MaterialPageRoute(builder: (_) => const GlobalMapViewScreen()),
+      );
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
-    final authProvider = context.watch<AuthProvider>(); // u could also use provider.of(context)
+    final authProvider = context.watch<AuthProvider>();
+    final sensorProvider = context.watch<SensorProvider>();
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final profile = authProvider.userProfile;
 
     return Scaffold(
-      backgroundColor: Color(0xFFF9FBF9),
-      body: ListView(
-        children: [
-          // Header
-          if (authProvider.userProfile != null) ...[
-            Container(
-              padding: EdgeInsets.fromLTRB(16, 16, 16, 8),
-              child: Row(
+      appBar: AppBar(
+        title: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              profile != null ? 'Hi, ${profile.name}' : 'EcoSense',
+              style: theme.textTheme.titleLarge?.copyWith(
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+            Text(
+              'Environmental Telemetry Dashboard',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: colors.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          IconButton(
+            tooltip: 'Export Data',
+            onPressed: () {
+              Navigator.of(context).push(
+                MaterialPageRoute(builder: (_) => const DataExportScreen()),
+              );
+            },
+            icon: const Icon(Icons.cloud_download_outlined),
+          ),
+          IconButton(
+            tooltip: 'Settings',
+            onPressed: () {
+              Navigator.of(context).push(
+                MaterialPageRoute(builder: (_) => const SettingsScreen()),
+              );
+            },
+            icon: const Icon(Icons.settings_outlined),
+          ),
+        ],
+      ),
+      body: RefreshIndicator(
+        onRefresh: _handleRefresh,
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+          children: [
+            // --- User EcoPoints Pill ---
+            if (profile != null)
+              Row(
                 children: [
-                  Expanded(
-                    child: Center(
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      color: colors.primaryContainer,
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.eco_rounded,
+                          size: 18,
+                          color: colors.onPrimaryContainer,
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          '${profile.points} EcoPoints',
+                          style: TextStyle(
+                            color: colors.onPrimaryContainer,
+                            fontWeight: FontWeight.bold,
+                            fontSize: 13,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  if (authProvider.userStats != null &&
+                      authProvider.userStats!.rank > 0)
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 6,
+                      ),
+                      decoration: BoxDecoration(
+                        color: colors.secondaryContainer,
+                        borderRadius: BorderRadius.circular(20),
+                      ),
                       child: Text(
-                        "Hi, ${authProvider.userProfile!.name}", // 'Hi, ${user.name}',
+                        'Rank #${authProvider.userStats!.rank}',
                         style: TextStyle(
-                          color: Color(0xFF101910),
-                          fontSize: 18,
-                          fontWeight: FontWeight.bold,
+                          color: colors.onSecondaryContainer,
+                          fontWeight: FontWeight.w600,
+                          fontSize: 13,
                         ),
                       ),
                     ),
+                ],
+              ),
+
+            // --- Offline Pending Sync Banner ---
+            if (sensorProvider.pendingQueueCount > 0) ...[
+              const SizedBox(height: 12),
+              Card(
+                color: Colors.amber.withValues(alpha: 0.14),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 10,
                   ),
-                  SizedBox(
-                    width: 48,
-                    height: 48,
-                    child: IconButton(
-                      padding: EdgeInsets.all(0),
-                      onPressed: () {
-                        Navigator.of(context).push(
-                          MaterialPageRoute(
-                            builder: (context) => const DataExportScreen(),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.cloud_off_rounded,
+                        color: Colors.amber.shade900,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          '${sensorProvider.pendingQueueCount} offline reading${sensorProvider.pendingQueueCount == 1 ? "" : "s"} waiting to sync',
+                          style: TextStyle(
+                            color: Colors.amber.shade900,
+                            fontWeight: FontWeight.w600,
+                            fontSize: 13,
                           ),
-                        );
-                      },
-                      icon: Icon(
-                        Icons.cloud_download_rounded,
-                        color: Color(0xFF101910),
-                        size: 24,
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: sensorProvider.isSyncing
+                            ? null
+                            : () async {
+                                final synced =
+                                    await sensorProvider.syncPendingQueue();
+                                if (!context.mounted) return;
+                                if (synced > 0) {
+                                  await _handleRefresh();
+                                  if (!context.mounted) return;
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(
+                                      content: Text(
+                                        'Synced $synced queued reading${synced == 1 ? "" : "s"}!',
+                                      ),
+                                      behavior: SnackBarBehavior.floating,
+                                    ),
+                                  );
+                                }
+                              },
+                        child: Text(
+                          sensorProvider.isSyncing ? 'Syncing...' : 'Sync Now',
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+            const SizedBox(height: 16),
+
+            // --- Latest Community Snapshot ---
+            Text(
+              'Latest Global Snapshot',
+              style: theme.textTheme.titleMedium?.copyWith(
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+            const SizedBox(height: 10),
+
+            if (_isLoadingData)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 28),
+                child: Center(child: CircularProgressIndicator()),
+              )
+            else
+              Row(
+                children: [
+                  Expanded(
+                    child: _buildMetricCard(
+                      context: context,
+                      icon: Icons.speed_rounded,
+                      title: 'Pressure',
+                      value: _latestPoint?.pressure != null
+                          ? '${_latestPoint!.pressure!.toStringAsFixed(1)} hPa'
+                          : 'N/A',
+                      grade: SensorThresholds.pressureGrade(
+                        _latestPoint?.pressure,
+                      ),
+                      accent: SensorThresholds.pressureColor(
+                        _latestPoint?.pressure,
+                        brightness: theme.brightness,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: _buildMetricCard(
+                      context: context,
+                      icon: Icons.graphic_eq_rounded,
+                      title: 'Noise',
+                      value: _latestPoint?.noiseLevel != null
+                          ? '${_latestPoint!.noiseLevel!.toStringAsFixed(1)} dB'
+                          : 'N/A',
+                      grade: SensorThresholds.noiseGrade(
+                        _latestPoint?.noiseLevel,
+                      ),
+                      accent: SensorThresholds.noiseColor(
+                        _latestPoint?.noiseLevel,
+                        brightness: theme.brightness,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: _buildMetricCard(
+                      context: context,
+                      icon: Icons.wb_sunny_rounded,
+                      title: 'Light',
+                      value: _latestPoint?.lightIntensity != null
+                          ? '${_latestPoint!.lightIntensity} lux'
+                          : 'N/A',
+                      grade: SensorThresholds.lightGrade(
+                        _latestPoint?.lightIntensity,
+                      ),
+                      accent: SensorThresholds.lightColor(
+                        _latestPoint?.lightIntensity,
+                        brightness: theme.brightness,
                       ),
                     ),
                   ),
                 ],
               ),
-            ),
+            const SizedBox(height: 16),
 
-            // Badge
-            Container(
-              padding: EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-              child: Row(
-                children: [
-                  Container(
-                    padding: EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                    decoration: BoxDecoration(
-                      color: Color(0xFFEAF1E9),
-                      borderRadius: BorderRadius.circular(8),
+            // --- Primary Actions ---
+            Row(
+              children: [
+                Expanded(
+                  child: FilledButton.icon(
+                    onPressed: _openScanPage,
+                    icon: const Icon(Icons.sensors_rounded),
+                    label: const Text('Start Scan'),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: _openMap,
+                    icon: const Icon(Icons.map_outlined),
+                    label: const Text('Explore Map'),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 24),
+
+            // --- Latest Contributions ---
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(
+                  'Latest Contributions',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                if (_recentContributions.isNotEmpty)
+                  Text(
+                    '${_recentContributions.length} recent',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: colors.onSurfaceVariant,
                     ),
-                    child: Row(
-                      children: [
-                        Icon(
-                          Icons.eco_outlined,
-                          color: Color(0xFF101910),
-                          size: 20,
+                  ),
+              ],
+            ),
+            const SizedBox(height: 12),
+
+            if (_isLoadingData)
+              const SizedBox(
+                height: 160,
+                child: Center(child: CircularProgressIndicator()),
+              )
+            else if (_recentContributions.isEmpty)
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Column(
+                    children: [
+                      Icon(
+                        Icons.eco_outlined,
+                        size: 44,
+                        color: colors.onSurfaceVariant,
+                      ),
+                      const SizedBox(height: 10),
+                      const Text(
+                        'No environmental readings yet',
+                        style: TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        'Tap Start Scan to submit the first measurement!',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: colors.onSurfaceVariant,
                         ),
-                        SizedBox(width: 8),
+                      ),
+                    ],
+                  ),
+                ),
+              )
+            else
+              SizedBox(
+                height: 154,
+                child: ListView.separated(
+                  scrollDirection: Axis.horizontal,
+                  itemCount: _recentContributions.length,
+                  separatorBuilder: (_, __) => const SizedBox(width: 12),
+                  itemBuilder: (context, index) => _buildContributionCard(
+                    context,
+                    _recentContributions[index],
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMetricCard({
+    required BuildContext context,
+    required IconData icon,
+    required String title,
+    required String value,
+    required String grade,
+    required Color accent,
+  }) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(icon, size: 18, color: accent),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    title,
+                    style: theme.textTheme.labelMedium?.copyWith(
+                      color: colors.onSurfaceVariant,
+                      fontWeight: FontWeight.w600,
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerLeft,
+              child: Text(
+                value,
+                style: theme.textTheme.titleMedium?.copyWith(
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ),
+            const SizedBox(height: 6),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+              decoration: BoxDecoration(
+                color: accent.withValues(alpha: 0.14),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Text(
+                grade,
+                style: TextStyle(
+                  fontSize: 10,
+                  fontWeight: FontWeight.w700,
+                  color: accent,
+                ),
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildContributionCard(BuildContext context, DataPoint dp) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final formattedTime = DateFormat.MMMd().add_jm().format(dp.timestamp.toLocal());
+
+    return SizedBox(
+      width: 245,
+      child: Card(
+        clipBehavior: Clip.antiAlias,
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  CircleAvatar(
+                    radius: 16,
+                    backgroundColor: colors.primaryContainer,
+                    child: Icon(
+                      Icons.location_on_rounded,
+                      size: 16,
+                      color: colors.onPrimaryContainer,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
                         Text(
-                          '${authProvider.userProfile!.points}',
-                          style: TextStyle(
-                            color: Color(0xFF101910),
-                            fontSize: 14,
-                            fontWeight: FontWeight.w500,
+                          dp.submittedByName,
+                          style: theme.textTheme.titleSmall?.copyWith(
+                            fontWeight: FontWeight.bold,
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        Text(
+                          formattedTime,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: colors.onSurfaceVariant,
                           ),
                         ),
                       ],
@@ -91,316 +525,65 @@ class HomePage extends StatelessWidget {
                   ),
                 ],
               ),
-            ),
-          ] else
-            const Center(child: CircularProgressIndicator()),
-          // Metrics Cards
-          Container(
-            padding: EdgeInsets.all(16),
-            child: FutureBuilder<DataPoint?>(
-              future: DataService().fetchMostRecentGlobalDataPoint(),
-              builder: (context, snapshot) {
-                if (snapshot.connectionState == ConnectionState.waiting) {
-                  // Show loading placeholders for stat cards
-                  return const Center(child: CircularProgressIndicator());
-                } else if (snapshot.hasData && snapshot.data != null) {
-                  final DataPoint latestPoint = snapshot.data!;
-                  return Row(
-                    children: [
-                      Expanded(
-                        child: _buildMetricCard(
-                          context,
-                          'Pressure',
-                          latestPoint.pressure != null ? '${latestPoint.pressure!.toStringAsFixed(1)} hPa' : 'N/A',
-                        ),
-                      ),
-                      SizedBox(width: 16),
-                      Expanded(
-                        child: _buildMetricCard(
-                          context,
-                          'Noise Level',
-                          '${latestPoint.noiseLevel?.toStringAsFixed(1) ?? 'N/A'} dB',
-                        ),
-                      ),
-                      SizedBox(width: 16),
-                      Expanded(
-                        child: _buildMetricCard(
-                          context,
-                          'Light Intensity',
-                          '${latestPoint.lightIntensity ?? 'N/A'} lux',
-                        ),
-                      ),
-                    ],
-                  );
-                } else {
-                  // No data available
-                  return Row(
-                    children: [
-                      Expanded(child: _noDataStatCard(title: 'Pressure')),
-                      SizedBox(width: 15),
-                      Expanded(child: _noDataStatCard(title: 'Noise')),
-                    ],
-                  );
-                }
-              },
-            ),
-          ),
-
-          // Action Buttons
-          Container(
-            padding: EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Expanded(
-                  child: ElevatedButton(
-                    onPressed: () {
-                      Navigator.of(context).push(
-                        MaterialPageRoute(
-                          builder: (context) => const LiveSensorReadingsPage(),
-                        ),
-                      );
-                    },
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: Color(0xFF298321),
-                      foregroundColor: Color(0xFFF9FBF9),
-                      padding: EdgeInsets.symmetric(vertical: 12),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                    ),
-                    child: Text(
-                      'Start Scan',
-                      style: TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                  ),
-                ),
-                SizedBox(width: 12),
-                Expanded(
-                  child: OutlinedButton(
-                    onPressed: () {
-                      Navigator.pushReplacement<void, void>(
-                        context,
-                        MaterialPageRoute<void>(
-                          builder: (BuildContext context) =>
-                              const GlobalMapViewScreen(),
-                        ),
-                      );
-                    },
-                    style: OutlinedButton.styleFrom(
-                      backgroundColor: Color(0xFFEAF1E9),
-                      foregroundColor: Color(0xFF101910),
-                      padding: EdgeInsets.symmetric(vertical: 12),
-                      side: BorderSide.none,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                    ),
-                    child: Text(
-                      'View Map',
-                      style: TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-
-          // Latest Contributions Title
-          Container(
-            padding: EdgeInsets.fromLTRB(16, 20, 16, 12),
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: Text(
-                'Latest Contributions',
-                style: TextStyle(
-                  color: Color(0xFF101910),
-                  fontSize: 22,
-                  fontWeight: FontWeight.bold,
+              const SizedBox(height: 10),
+              Text(
+                '${dp.latitude.toStringAsFixed(3)}°, ${dp.longitude.toStringAsFixed(3)}°',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: colors.onSurfaceVariant,
                 ),
               ),
-            ),
-          ),
-
-          // Contributions List
-          Container(
-            height: 220,
-            padding: EdgeInsets.symmetric(horizontal: 16),
-            child: _buildContributionItem(
-              'images/sound.png',
-            ),
-          ),
-        ],
-      ),
-
-    );
-  }
-
-  Widget _buildMetricCard(BuildContext context, String title, String value) {
-    return Container(
-      padding: EdgeInsets.all(24),
-      decoration: BoxDecoration(
-        color: Color(0xFFEAF1E9),
-        borderRadius: BorderRadius.circular(8),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            title,
-            style: TextStyle(
-              color: Color(0xFF101910),
-              fontSize: 16,
-              fontWeight: FontWeight.w500,
-            ),
-          ),
-          SizedBox(height: 8),
-          Text(
-            value,
-            style: TextStyle(
-              color: Color(0xFF101910),
-              fontSize: 24,
-              fontWeight: FontWeight.bold,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildContributionItem(String imageUrl) {
-    final dataService = DataService();
-    return FutureBuilder(
-      future: dataService.fetchLatestGlobalData(limit: 20),
-      builder: (context, snapshot) {
-        if (snapshot.connectionState == ConnectionState.waiting) {
-          // Show loading indicator while fetching data
-          return const Center(child: CircularProgressIndicator());
-        } else if (snapshot.hasData && snapshot.data!.isNotEmpty) {
-          // Data loaded successfully, build the horizontal list
-          final List<DataPoint> dataPoints = snapshot.data!;
-
-          return SizedBox(
-            height: 120, // Set a fixed height for the horizontal list
-            child: ListView.builder(
-              scrollDirection: Axis.horizontal, // Horizontal scrolling
-              itemCount: dataPoints.length,
-              itemBuilder: (context, index) {
-                final dataPoint = dataPoints[index];
-                // You can build a more complex card widget here
-                return _buildDataPointCard(context, dataPoint, imageUrl);
-              },
-            ),
-          );
-        } else {
-          // Handle empty data state
-          return const Center(
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Icon(Icons.info_outline, color: Colors.grey, size: 50),
-                SizedBox(height: 10),
-                Text('No data available yet. Be the first to contribute!'),
-              ],
-            ),
-          );
-        }
-      },
-    );
-  }
-
-  Widget _buildDataPointCard(
-    BuildContext context,
-    DataPoint dataPoint,
-    String imageUrl,
-  ) {
-    return Container(
-      width: 200,
-      margin: const EdgeInsets.only(right: 15),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Container(
-            height: 160,
-            decoration: BoxDecoration(
-              image: DecorationImage(
-                image: AssetImage(imageUrl),
-                fit: BoxFit.cover,
+              const Spacer(),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  if (dp.pressure != null)
+                    _metricChip(
+                      '${dp.pressure!.toStringAsFixed(1)} hPa',
+                      SensorThresholds.pressureColor(
+                        dp.pressure,
+                        brightness: theme.brightness,
+                      ),
+                    ),
+                  if (dp.noiseLevel != null)
+                    _metricChip(
+                      '${dp.noiseLevel!.toStringAsFixed(1)} dB',
+                      SensorThresholds.noiseColor(
+                        dp.noiseLevel,
+                        brightness: theme.brightness,
+                      ),
+                    ),
+                  if (dp.lightIntensity != null)
+                    _metricChip(
+                      '${dp.lightIntensity} lux',
+                      SensorThresholds.lightColor(
+                        dp.lightIntensity,
+                        brightness: theme.brightness,
+                      ),
+                    ),
+                ],
               ),
-              borderRadius: BorderRadius.circular(8),
-            ),
-          ),
-          SizedBox(height: 16),
-          Text(
-            'Coordinates: (${dataPoint.latitude.toStringAsFixed(2)}, ${dataPoint.longitude.toStringAsFixed(2)})',
-            style: TextStyle(
-              color: Color(0xFF101910),
-              fontSize: 16,
-              fontWeight: FontWeight.w500,
-            ),
-          ),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              if (dataPoint.pressure != null) ...[
-                Text(
-                  'Pressure: ${dataPoint.pressure!.toStringAsFixed(1)} hPa',
-                  style: TextStyle(color: Color(0xFF5C8E57), fontSize: 14),
-                ),
-              ],
-              if (dataPoint.noiseLevel != null) ...[
-                Text(
-                  'Noise: ${dataPoint.noiseLevel?.toStringAsFixed(1)} dB',
-                  style: TextStyle(color: Color(0xFF5C8E57), fontSize: 14),
-                ),
-              ],
-              if (dataPoint.lightIntensity != null) ...[
-                Text(
-                  'Light: ${dataPoint.lightIntensity} lux',
-                  style: TextStyle(color: Color(0xFF5C8E57), fontSize: 14),
-                ),
-              ],
             ],
           ),
-        ],
+        ),
       ),
     );
   }
 
-  /// A placeholder for a stat card when there's no data available.
-  static Widget _noDataStatCard({required String title}) {
+  Widget _metricChip(String label, Color color) {
     return Container(
-      height: 120,
-      padding: const EdgeInsets.all(12),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
       decoration: BoxDecoration(
-        color: Colors.grey[100],
-        borderRadius: BorderRadius.circular(15),
-        border: Border.all(color: Colors.grey, width: 1),
+        color: color.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(8),
       ),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Icon(Icons.info_outline, color: Colors.grey, size: 24),
-          const SizedBox(height: 5),
-          Text(
-            title,
-            style: const TextStyle(
-              fontSize: 14,
-              fontWeight: FontWeight.bold,
-              color: Colors.grey,
-            ),
-          ),
-          const Text(
-            'No Data',
-            style: TextStyle(fontSize: 12, color: Colors.grey),
-          ),
-        ],
+      child: Text(
+        label,
+        style: TextStyle(
+          color: color,
+          fontSize: 12,
+          fontWeight: FontWeight.w600,
+        ),
       ),
     );
   }

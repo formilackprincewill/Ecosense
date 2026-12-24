@@ -1,419 +1,601 @@
 import 'package:ecosense/providers/auth_provider.dart';
 import 'package:ecosense/providers/sensor_provider.dart';
+import 'package:ecosense/utils/sensor_thresholds.dart';
 import 'package:flutter/material.dart';
+import 'package:permission_handler/permission_handler.dart';
 import 'package:provider/provider.dart';
 
-class LiveSensorReadingsPage extends StatelessWidget {
+class LiveSensorReadingsPage extends StatefulWidget {
   const LiveSensorReadingsPage({super.key});
 
   @override
-  Widget build(BuildContext context) {
-    // Access the SensorProvider
-    final sensorProvider = context.watch<SensorProvider>();
-    final authProvider = context.watch<AuthProvider>(); // u could also use provider.of(context)
+  State<LiveSensorReadingsPage> createState() => _LiveSensorReadingsPageState();
+}
 
-    void stopCapturing() async {
-      sensorProvider.stopCapturing();
+class _LiveSensorReadingsPageState extends State<LiveSensorReadingsPage> {
+  static const int _recommendedSeconds = 5;
+  bool _isSubmitting = false;
+  bool _hasCapturedSession = false;
 
-      // Ensure user is logged in
-      if (!authProvider.isLoggedIn) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Please log in to submit data.')),
-        );
-        // Optionally navigate to login screen
-        return;
-      }
-      // Get the latest readings (should be populated after stopCapturing)
-      final readingsToSubmit = sensorProvider.currentReadings;
-      final userId = authProvider.user?.id; // Get the Supabase User ID
+  Future<void> _startCapture() async {
+    final sensorProvider = context.read<SensorProvider>();
+    final started = await sensorProvider.startCapturing();
+    if (!mounted) return;
 
-      // Basic validation: Check if we have location and user ID
-      if (userId == null || userId.isEmpty) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('User authentication error. Cannot submit data.'),
-          ),
-        );
-        return;
-      }
-      if ((readingsToSubmit.latitude.abs() < 1e-6) &&
-          (readingsToSubmit.longitude.abs() < 1e-6)) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Location not available. Cannot submit data.'),
-          ),
-        );
-        return;
-      }
-
-      // Note: You might want more robust checks for other sensor values
-
-      // Show loading indicator
-      final snackBar = SnackBar(
-        content: const Row(
-          children: [
-            CircularProgressIndicator(color: Colors.white),
-            SizedBox(width: 10),
-            Text('Submitting data and awarding points...'),
-          ],
-        ),
-        duration: const Duration(
-          seconds: 15,
-        ), // Adjust duration or make it indefinite
-        // Optionally add an action to cancel/close if needed
-      );
-      ScaffoldMessenger.of(context).showSnackBar(snackBar);
-      try {
-        // --- CALL THE SUBMISSION METHOD ---
-        // This method will handle writing to Firestore AND awarding points
-        final result = await sensorProvider.submitDataAndAwardPoints(
-          userId: userId, // Pass the user ID
-          // Pass the readings from sensorProvider.currentReadings
-          latitude: readingsToSubmit.latitude,
-          longitude: readingsToSubmit.longitude,
-          // Use appropriate getters based on your SensorReadings model
-          // The model we built earlier had accX, gyroX, etc., but API expects air_quality, noise_level, light_intensity
-          // You might need to map or derive these values.
-          // For now, assuming your SensorReadings model has these specific fields or you derive them:
-          pressure: readingsToSubmit.pressure,
-          noiseLevel: readingsToSubmit.noiseLevel,
-          lightIntensity: readingsToSubmit.lightIntensity?.round(),
-          // If you have specific AQ sensor data, use that instead of pressure
-          timestamp: readingsToSubmit.timestamp,
-        );
-
-        // Remove loading snackbar
-        if (!context.mounted) return;
-        ScaffoldMessenger.of(context).hideCurrentSnackBar();
-
-        if (result['success'] == true) {
-          // Handle success
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(
-                result['message'] ??
-                    'Data submitted successfully! Points awarded!',
-              ),
-              backgroundColor: Colors.green,
-            ),
-          );
-
-          // Force global Provider refresh to sync Dashboard metrics & UI points
-          authProvider.refreshUserProfileAndHistory();
-
-          // Navigate back to Home Dashboard or another screen
-          Navigator.of(
-            context,
-          ).pop(); // Or use Navigator.pushNamedAndRemoveUntil(...)
-        } else {
-          // Handle API error
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(result['error'] ?? 'Failed to submit data.'),
-              backgroundColor: Colors.red,
-            ),
-          );
-        }
-      } catch (e) {
-        // Remove loading snackbar
-        if (!context.mounted) return;
-        ScaffoldMessenger.of(context).hideCurrentSnackBar();
-        // Handle network or unexpected errors
+    if (started) {
+      setState(() => _hasCapturedSession = true);
+      if (!sensorProvider.microphoneAvailable &&
+          sensorProvider.microphoneErrorMessage.isNotEmpty) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Submission error: $e'),
-            backgroundColor: Colors.red,
+            content: Text(sensorProvider.microphoneErrorMessage),
+            behavior: SnackBarBehavior.floating,
           ),
         );
       }
-      // --- END OF SUBMIT LOGIC ---
+    } else {
+      final msg = sensorProvider.locationErrorMessage.isNotEmpty
+          ? sensorProvider.locationErrorMessage
+          : 'Location permission is required to capture readings.';
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Permission Required'),
+          content: Text(msg),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('Cancel'),
+            ),
+            if (sensorProvider.permissionPermanentlyDenied)
+              FilledButton(
+                onPressed: () {
+                  Navigator.of(ctx).pop();
+                  openAppSettings();
+                },
+                child: const Text('Open Settings'),
+              ),
+          ],
+        ),
+      );
+    }
+  }
+
+  Future<void> _stopCaptureOnly() async {
+    await context.read<SensorProvider>().stopCapturing();
+  }
+
+  void _discardSession() {
+    context.read<SensorProvider>().resetSession();
+    setState(() => _hasCapturedSession = false);
+  }
+
+  Future<void> _submitReadings() async {
+    final sensorProvider = context.read<SensorProvider>();
+    final authProvider = context.read<AuthProvider>();
+
+    if (sensorProvider.isCapturing) {
+      await sensorProvider.stopCapturing();
+    }
+    if (!mounted) return;
+
+    if (!authProvider.isLoggedIn || authProvider.user == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Please log in to submit environmental data.'),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+      return;
     }
 
-    return Scaffold(
-      backgroundColor: Color(0xFFF9FBF9),
-      appBar: AppBar(
-        backgroundColor: Colors.transparent,
-        elevation: 0,
-        title: const Text(
-          'Live Sensor Readings',
-          style: TextStyle(
-            fontSize: 18,
-            fontWeight: FontWeight.bold,
-            color: Color(0xFF101910),
+    final readings = sensorProvider.aggregatedReadings;
+    if (!readings.hasValidLocation) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: const Text(
+            'Waiting for GPS lock. Move to an open area and capture again.',
           ),
+          backgroundColor: Theme.of(context).colorScheme.error,
+          behavior: SnackBarBehavior.floating,
         ),
-        leading: IconButton(
-          icon: const Icon(Icons.arrow_back_ios_new, color: Color(0xFF101910)),
-          onPressed: () => Navigator.of(context).pop(),
+      );
+      return;
+    }
+
+    if (!readings.hasAnySensorData) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: const Text(
+            'No sensor data recorded yet. Capture for at least 3–5 seconds.',
+          ),
+          backgroundColor: Theme.of(context).colorScheme.error,
+          behavior: SnackBarBehavior.floating,
         ),
-      ),
-      body: ListView(
-        children: [
-          // Air Quality Index Card
-          _buildSensorCard(
-            context: context,
-            image: 'images/pressure.png',
-            title: 'Air Pressure',
-            value:
-                sensorProvider.currentReadings.pressure?.toStringAsFixed(1) ??
-                'N/A',
-            unit: 'hPa',
-            grade: 'Good',
-            color: _getPressureColor(
-              sensorProvider.currentReadings.pressure,
-            ), //Color(0xFF5C8E57),
-          ),
+      );
+      return;
+    }
 
-          // Noise Level Card
-          _buildSensorCard(
-            context: context,
-            image: 'images/sound.png',
-            title: 'Noise Level',
-            value:
-                sensorProvider.currentReadings.noiseLevel?.toStringAsFixed(1) ??
-                'N/A',
-            unit: 'dB',
-            grade: 'Moderate',
-            color: _getNoiseColor(
-              sensorProvider.currentReadings.noiseLevel,
-            ), //Color(0xFF5C8E57),
-          ),
+    setState(() => _isSubmitting = true);
 
-          // Light Intensity Card
-          _buildSensorCard(
-            context: context,
-            image: 'images/light.png',
-            title: 'Light Intensity',
-            value:
-                sensorProvider.currentReadings.lightIntensity?.toStringAsFixed(
-                  0,
-                ) ??
-                'N/A',
-            unit: 'lux',
-            grade: 'Bright',
-            color: _getLightColor(
-              sensorProvider.currentReadings.lightIntensity,
-            ), //Color(0xFF5C8E57),
-          ),
-        ],
-      ),
+    try {
+      final result = await sensorProvider.submitDataAndAwardPoints(
+        userId: authProvider.user!.id,
+        submittedByName: authProvider.userProfile?.name,
+        latitude: readings.latitude,
+        longitude: readings.longitude,
+        altitude: readings.altitude,
+        gpsAccuracy: readings.gpsAccuracy,
+        pressure: readings.pressure,
+        noiseLevel: readings.noiseLevel,
+        lightIntensity: readings.lightIntensity,
+        sampleCount: readings.sampleCount,
+        timestamp: readings.timestamp,
+      );
 
-      // Bottom Section
-      bottomNavigationBar: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          // Location Section
-          Container(
-            padding: EdgeInsets.fromLTRB(16, 20, 16, 12),
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: Text(
-                'Location',
-                style: TextStyle(
-                  color: Color(0xFF101910),
-                  fontSize: 22,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
+      if (!mounted) return;
+      setState(() => _isSubmitting = false);
+
+      if (result['success'] == true) {
+        sensorProvider.resetSession();
+        setState(() => _hasCapturedSession = false);
+        authProvider.refreshUserProfileAndHistory();
+
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              result['message']?.toString() ?? 'Data submitted successfully!',
             ),
+            backgroundColor: result['wasCached'] == true
+                ? Colors.amber.shade800
+                : Colors.green.shade700,
+            behavior: SnackBarBehavior.floating,
           ),
-          Container(
-            padding: EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-            child: Text(
-              '${sensorProvider.currentReadings.latitude.toStringAsFixed(4)}, ${sensorProvider.currentReadings.longitude.toStringAsFixed(4)}',
-              style: TextStyle(color: Color(0xFF101910), fontSize: 16),
+        );
+        Navigator.of(context).pop(true);
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              result['error']?.toString() ?? 'Failed to submit data.',
             ),
+            backgroundColor: Theme.of(context).colorScheme.error,
+            behavior: SnackBarBehavior.floating,
           ),
-          if (sensorProvider.currentReadings.altitude != null) ...[
-            Container(
-              padding: EdgeInsets.fromLTRB(16, 20, 16, 12),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: Text(
-                  'Altitude',
-                  style: TextStyle(
-                    color: Color(0xFF101910),
-                    fontSize: 22,
-                    fontWeight: FontWeight.bold,
+        );
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _isSubmitting = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Submission error: $e'),
+          backgroundColor: Theme.of(context).colorScheme.error,
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    }
+  }
+
+  String _formatDuration(Duration d) {
+    final mins = d.inMinutes.remainder(60).toString().padLeft(2, '0');
+    final secs = d.inSeconds.remainder(60).toString().padLeft(2, '0');
+    return '$mins:$secs';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final sensorProvider = context.watch<SensorProvider>();
+    final readings = sensorProvider.currentReadings;
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final isCapturing = sensorProvider.isCapturing;
+    final elapsedSecs = sensorProvider.captureDuration.inSeconds;
+    final windowProgress = (elapsedSecs / _recommendedSeconds).clamp(0.0, 1.0);
+
+    return PopScope(
+      canPop: true,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop && sensorProvider.isCapturing) {
+          sensorProvider.stopCapturing();
+        }
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          title: const Text('Live Environmental Scan'),
+          leading: IconButton(
+            icon: const Icon(Icons.arrow_back_ios_new),
+            onPressed: () async {
+              if (sensorProvider.isCapturing) {
+                await sensorProvider.stopCapturing();
+              }
+              if (context.mounted) Navigator.of(context).pop();
+            },
+          ),
+          actions: [
+            if (isCapturing)
+              Padding(
+                padding: const EdgeInsets.only(right: 12),
+                child: Chip(
+                  avatar: const Icon(
+                    Icons.fiber_manual_record,
+                    size: 14,
+                    color: Colors.red,
                   ),
+                  label: Text(_formatDuration(sensorProvider.captureDuration)),
+                  visualDensity: VisualDensity.compact,
                 ),
               ),
-            ),
-            Container(
-              padding: EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-              child: Text(
-                '${sensorProvider.currentReadings.altitude!.toStringAsFixed(1)} m',
-                style: TextStyle(color: Color(0xFF101910), fontSize: 16),
-              ),
-            ),
           ],
-
-          // Action Buttons
-          Container(
-            padding: EdgeInsets.all(16),
-            child: Column(
-              children: [
-                if (!sensorProvider.isCapturing)
-                  SizedBox(
-                    width: double.infinity,
-                    child: ElevatedButton(
-                      onPressed: () {
-                        sensorProvider.startCapturing();
-                      },
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: Color(0xFF298321),
-                        foregroundColor: Color(0xFFF9FBF9),
-                        minimumSize: Size(double.infinity, 48),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(8),
+        ),
+        body: ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            // --- Sampling Quality Banner ---
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(
+                          isCapturing
+                              ? Icons.sensors_rounded
+                              : (_hasCapturedSession
+                                  ? Icons.check_circle_outline
+                                  : Icons.info_outline),
+                          color: isCapturing
+                              ? colors.primary
+                              : colors.onSurfaceVariant,
                         ),
-                        padding: EdgeInsets.symmetric(
-                          horizontal: 20,
-                          vertical: 12,
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            isCapturing
+                                ? (elapsedSecs < _recommendedSeconds
+                                    ? 'Averaging samples… hold steady for ${_recommendedSeconds - elapsedSecs}s'
+                                    : 'Optimal window reached (${sensorProvider.totalSampleCount} samples averaged)')
+                                : (_hasCapturedSession
+                                    ? 'Session paused — review averaged readings & submit'
+                                    : 'Tap Start Scan to collect a 5-second averaged reading'),
+                            style: theme.textTheme.bodyMedium?.copyWith(
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
                         ),
-                      ),
-                      child: Text(
-                        'Start Capture',
-                        style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
+                      ],
                     ),
-                  ),
-                SizedBox(height: 12),
-                if (sensorProvider.isCapturing)
-                  SizedBox(
-                    width: double.infinity,
-                    child: OutlinedButton(
-                      onPressed: stopCapturing,
-                      style: OutlinedButton.styleFrom(
-                        backgroundColor: Color(0xFFEAF1E9),
-                        foregroundColor: Color(0xFF101910),
-                        minimumSize: Size(double.infinity, 48),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                        side: BorderSide.none,
-                        padding: EdgeInsets.symmetric(
-                          horizontal: 20,
-                          vertical: 12,
+                    if (isCapturing) ...[
+                      const SizedBox(height: 10),
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(4),
+                        child: LinearProgressIndicator(
+                          value: windowProgress,
+                          minHeight: 6,
                         ),
                       ),
-                      child: Text(
-                        'Stop & Submit',
-                        style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                    ),
-                  ),
-              ],
+                    ],
+                  ],
+                ),
+              ),
             ),
+            const SizedBox(height: 12),
+
+            // --- GPS Status Pill ---
+            Card(
+              child: ListTile(
+                leading: CircleAvatar(
+                  backgroundColor: readings.hasValidLocation
+                      ? Colors.green.withValues(alpha: 0.15)
+                      : Colors.amber.withValues(alpha: 0.15),
+                  child: Icon(
+                    readings.hasValidLocation
+                        ? Icons.gps_fixed_rounded
+                        : Icons.gps_not_fixed_rounded,
+                    color: readings.hasValidLocation
+                        ? Colors.green.shade700
+                        : Colors.amber.shade800,
+                  ),
+                ),
+                title: Text(
+                  readings.hasValidLocation
+                      ? 'GPS Locked${readings.gpsAccuracy != null ? " (±${readings.gpsAccuracy!.toStringAsFixed(0)} m)" : ""}'
+                      : (isCapturing ? 'Acquiring GPS lock…' : 'GPS Inactive'),
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
+                subtitle: Text(
+                  readings.hasValidLocation
+                      ? '${readings.latitude.toStringAsFixed(5)}, ${readings.longitude.toStringAsFixed(5)}'
+                          '${readings.altitude != null ? " • Alt ${readings.altitude!.toStringAsFixed(0)} m" : ""}'
+                      : 'Location coordinates will appear once locked',
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+
+            // --- Air Pressure Card ---
+            _buildTelemetryCard(
+              context: context,
+              icon: Icons.speed_rounded,
+              title: 'Air Pressure',
+              value: readings.pressure != null
+                  ? readings.pressure!.toStringAsFixed(1)
+                  : '--',
+              unit: 'hPa',
+              grade: sensorProvider.barometerAvailable
+                  ? SensorThresholds.pressureGrade(readings.pressure)
+                  : 'No Barometer Sensor',
+              accentColor: SensorThresholds.pressureColor(
+                readings.pressure,
+                brightness: theme.brightness,
+              ),
+              progress: readings.pressure != null
+                  ? ((readings.pressure! - 950) / 100).clamp(0.0, 1.0)
+                  : 0.0,
+              subtitle: sensorProvider.barometerAvailable
+                  ? 'Standard sea-level pressure is ~1013.2 hPa'
+                  : 'This device does not include a hardware barometer',
+            ),
+            const SizedBox(height: 12),
+
+            // --- Noise Level Card ---
+            _buildTelemetryCard(
+              context: context,
+              icon: Icons.graphic_eq_rounded,
+              title: 'Ambient Noise Level',
+              value: readings.noiseLevel != null
+                  ? readings.noiseLevel!.toStringAsFixed(1)
+                  : '--',
+              unit: 'dB SPL',
+              grade: sensorProvider.microphoneAvailable
+                  ? SensorThresholds.noiseGrade(readings.noiseLevel)
+                  : 'Mic Disabled',
+              accentColor: SensorThresholds.noiseColor(
+                readings.noiseLevel,
+                brightness: theme.brightness,
+              ),
+              progress: readings.noiseLevel != null
+                  ? (readings.noiseLevel! / 110.0).clamp(0.0, 1.0)
+                  : 0.0,
+              subtitle: sensorProvider.microphoneAvailable
+                  ? 'RMS PCM16 microphone estimate (<45 Quiet, >80 Hazardous)'
+                  : sensorProvider.microphoneErrorMessage,
+            ),
+            const SizedBox(height: 12),
+
+            // --- Light Intensity Card ---
+            _buildTelemetryCard(
+              context: context,
+              icon: Icons.wb_sunny_rounded,
+              title: 'Light Intensity',
+              value: readings.lightIntensity?.toString() ?? '--',
+              unit: 'lux',
+              grade: sensorProvider.lightSensorAvailable
+                  ? SensorThresholds.lightGrade(readings.lightIntensity)
+                  : 'No Light Sensor',
+              accentColor: SensorThresholds.lightColor(
+                readings.lightIntensity,
+                brightness: theme.brightness,
+              ),
+              progress: readings.lightIntensity != null
+                  ? (readings.lightIntensity! / 5000.0).clamp(0.0, 1.0)
+                  : 0.0,
+              subtitle: sensorProvider.lightSensorAvailable
+                  ? 'Ambient illuminance (keep top sensor uncovered)'
+                  : 'Ambient light sensor not available on this device',
+            ),
+            const SizedBox(height: 24),
+          ],
+        ),
+        bottomNavigationBar: SafeArea(
+          child: Container(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+            decoration: BoxDecoration(
+              color: colors.surface,
+              border: Border(
+                top: BorderSide(color: colors.outlineVariant),
+              ),
+            ),
+            child: _buildActionButtons(isCapturing, readings.hasAnySensorData),
           ),
-
-          // Spacer
-          Container(height: 20, color: Color(0xFFF9FBF9)),
-
-          // //bottom nav
-          // BottomNav(),
-        ],
+        ),
       ),
     );
   }
 
-  Widget _buildSensorCard({
+  Widget _buildActionButtons(bool isCapturing, bool hasData) {
+    if (_isSubmitting) {
+      return const SizedBox(
+        height: 50,
+        child: FilledButton(
+          onPressed: null,
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              SizedBox(
+                width: 20,
+                height: 20,
+                child: CircularProgressIndicator(strokeWidth: 2.5),
+              ),
+              SizedBox(width: 12),
+              Text('Submitting Reading...'),
+            ],
+          ),
+        ),
+      );
+    }
+
+    if (isCapturing) {
+      return Row(
+        children: [
+          Expanded(
+            child: OutlinedButton.icon(
+              onPressed: _stopCaptureOnly,
+              icon: const Icon(Icons.pause_rounded),
+              label: const Text('Pause'),
+              style: OutlinedButton.styleFrom(
+                minimumSize: const Size(0, 50),
+              ),
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            flex: 2,
+            child: FilledButton.icon(
+              onPressed: _submitReadings,
+              icon: const Icon(Icons.cloud_upload_rounded),
+              label: const Text('Stop & Submit'),
+              style: FilledButton.styleFrom(
+                minimumSize: const Size(0, 50),
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+
+    if (_hasCapturedSession && hasData) {
+      return Row(
+        children: [
+          Expanded(
+            child: OutlinedButton.icon(
+              onPressed: _discardSession,
+              icon: const Icon(Icons.delete_outline_rounded),
+              label: const Text('Discard'),
+              style: OutlinedButton.styleFrom(
+                minimumSize: const Size(0, 50),
+              ),
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            flex: 2,
+            child: FilledButton.icon(
+              onPressed: _submitReadings,
+              icon: const Icon(Icons.check_rounded),
+              label: const Text('Submit Reading'),
+              style: FilledButton.styleFrom(
+                minimumSize: const Size(0, 50),
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+
+    return SizedBox(
+      width: double.infinity,
+      height: 50,
+      child: FilledButton.icon(
+        onPressed: _startCapture,
+        icon: const Icon(Icons.play_arrow_rounded),
+        label: const Text(
+          'Start Sensor Scan',
+          style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTelemetryCard({
     required BuildContext context,
+    required IconData icon,
     required String title,
     required String value,
     required String unit,
-    required Color color,
-    required String image,
     required String grade,
+    required Color accentColor,
+    required double progress,
+    required String subtitle,
   }) {
-    return Container(
-      padding: EdgeInsets.all(16),
-      child: Container(
-        decoration: BoxDecoration(borderRadius: BorderRadius.circular(8)),
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
         child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Container(
-              height: 200, // aspect-video = 16:9 ratio
-              decoration: BoxDecoration(
-                image: DecorationImage(
-                  // image: NetworkImage(
-                  //   image, // Placeholder image
-                  // ),
-                  image: AssetImage(image),
-                  fit: BoxFit.cover,
+            Row(
+              children: [
+                CircleAvatar(
+                  backgroundColor: accentColor.withValues(alpha: 0.15),
+                  child: Icon(icon, color: accentColor),
                 ),
-                borderRadius: BorderRadius.circular(8),
-              ),
-            ),
-            Container(
-              padding: EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(
                     title,
-                    style: TextStyle(
-                      color: Color(0xFF101910),
-                      fontSize: 18,
+                    style: theme.textTheme.titleMedium?.copyWith(
                       fontWeight: FontWeight.bold,
                     ),
                   ),
-                  SizedBox(height: 8),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            '$value $unit',
-                            style: TextStyle(color: color, fontSize: 16),
-                          ),
-                          Text(
-                            grade,
-                            style: TextStyle(color: color, fontSize: 16),
-                          ),
-                        ],
-                      ),
-                    ],
+                ),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 4,
                   ),
-                ],
+                  decoration: BoxDecoration(
+                    color: accentColor.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                  child: Text(
+                    grade,
+                    style: TextStyle(
+                      color: accentColor,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.baseline,
+              textBaseline: TextBaseline.alphabetic,
+              children: [
+                Text(
+                  value,
+                  style: theme.textTheme.headlineMedium?.copyWith(
+                    fontWeight: FontWeight.bold,
+                    color: accentColor,
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Text(
+                  unit,
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    color: colors.onSurfaceVariant,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(4),
+              child: LinearProgressIndicator(
+                value: progress,
+                minHeight: 6,
+                backgroundColor: colors.surfaceContainerHighest,
+                color: accentColor,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              subtitle,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: colors.onSurfaceVariant,
               ),
             ),
           ],
         ),
       ),
     );
-  }
-
-  Color _getPressureColor(double? pressure) {
-    // Standard atmospheric pressure is ~1013 hPa
-    if (pressure == null) return Colors.grey;
-    if (pressure < 1000) return Colors.blue; // Low pressure, potentially stormy
-    if (pressure > 1025) return Colors.orange; // High pressure, potentially dry
-    return Colors.green; // Normal range
-  }
-
-  Color _getNoiseColor(double? noise) {
-    if (noise == null) return Colors.grey;
-    if (noise < 40) return Colors.green; // Quiet
-    if (noise < 60) return Colors.yellow; // Normal Conversation
-    if (noise < 80) return Colors.orange; // Busy Traffic
-    return Colors.red; // Loud / Potentially harmful
-  }
-
-  Color _getLightColor(int? light) {
-    if (light == null) return Colors.grey;
-    if (light < 50) return Colors.blueGrey; // Dark
-    if (light < 200) return Colors.blue; // Dim
-    if (light < 1000) return Colors.green; // Normal Indoor
-    if (light < 5000) return Colors.yellow; // Bright Indoor
-    return Colors.orange; // Very Bright / Outdoor Sunlight
   }
 }

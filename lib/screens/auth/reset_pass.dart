@@ -13,8 +13,8 @@ class _ResetPasswordPageState extends State<ResetPasswordPage> {
   final _formKey = GlobalKey<FormState>();
   final _emailController = TextEditingController();
   bool _isLoading = false;
-  String _message = ''; // For success or info messages
-  String _errorMessage = ''; // For error messages
+  String _message = '';
+  String _errorMessage = '';
 
   @override
   void dispose() {
@@ -23,216 +23,175 @@ class _ResetPasswordPageState extends State<ResetPasswordPage> {
   }
 
   Future<void> _submit() async {
-    if (_formKey.currentState!.validate()) {
+    if (!(_formKey.currentState?.validate() ?? false)) return;
+
+    setState(() {
+      _isLoading = true;
+      _message = '';
+      _errorMessage = '';
+    });
+
+    final email = _emailController.text.trim();
+    // Fixed: use context.read instead of context.watch inside callbacks
+    final authProvider = context.read<AuthProvider>();
+    final result = await authProvider.sendPasswordResetEmail(email);
+
+    if (!mounted) return;
+    setState(() => _isLoading = false);
+
+    if (result['success'] == true) {
       setState(() {
-        _isLoading = true;
-        _message = '';
-        _errorMessage = '';
+        _message =
+            result['message']?.toString() ?? 'Password reset email sent!';
       });
-
-      final String email = _emailController.text.trim();
-
-      final authProvider = context.watch<AuthProvider>(); // u could also use provider.of(context, listen: false)
-      final result = await authProvider.sendPasswordResetEmail(email);
-
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(_message),
+          backgroundColor: Colors.green.shade700,
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+      Future.delayed(const Duration(seconds: 4), () {
+        if (mounted && Navigator.of(context).canPop()) {
+          Navigator.of(context).pop();
+        }
+      });
+    } else {
       setState(() {
-        _isLoading = false;
+        _errorMessage =
+            result['error']?.toString() ?? 'Failed to send password reset email.';
       });
-
-      if (result['success'] == true) {
-        setState(() {
-          _message = result['message'] ?? 'Password reset email sent!';
-        });
-        // Optionally, show a snackbar and navigate back after a delay
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text(_message), backgroundColor: Colors.green),
-          );
-        }
-
-        // automatically goes back after a few seconds
-        Future.delayed(const Duration(seconds: 5), () {
-          if (mounted) {
-            Navigator.of(context).pop(); // Go back to login screen
-          }
-        });
-      } else {
-        setState(() {
-          _errorMessage =
-              result['error'] ?? 'Failed to send password reset email.';
-        });
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text(_errorMessage), backgroundColor: Colors.red),
-          );
-        }
-      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(_errorMessage),
+          backgroundColor: Theme.of(context).colorScheme.error,
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+
     return Scaffold(
-      backgroundColor: Color(0xFFF9FBF9),
-      body: Form(
-        key: _formKey,
-        child: Column(
-          children: [
-            // Header
-            Container(
-              padding: EdgeInsets.fromLTRB(16, 16, 16, 8),
-              child: Row(
-                children: [
-                  SizedBox(
-                    width: 48,
-                    height: 48,
-                    child: IconButton(
-                      padding: EdgeInsets.all(0),
-                      onPressed: () {
-                        Navigator.pop(context);
-                      },
-                      icon: Icon(
-                        Icons.arrow_back_ios_new,
-                        color: Color(0xFF101910),
-                        size: 24,
-                      ),
-                    ),
-                  ),
-                  Expanded(
-                    child: Center(
-                      child: Text(
-                        'Reset Password',
-                        style: TextStyle(
-                          color: Color(0xFF101910),
-                          fontSize: 18,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                    ),
-                  ),
-                  SizedBox(width: 48), // Spacer for alignment
-                ],
-              ),
-            ),
-
-            // Title
-            Container(
-              padding: EdgeInsets.fromLTRB(16, 20, 16, 12),
-              alignment: Alignment.centerLeft,
-              child: Text(
-                'Enter your email',
-                style: TextStyle(
-                  color: Color(0xFF101910),
-                  fontSize: 22,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-            ),
-
-            // Email Input
-            Container(
-              padding: EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-              child: TextFormField(
-                controller: _emailController,
-                keyboardType: TextInputType.emailAddress,
-                decoration: InputDecoration(
-                  filled: true,
-                  fillColor: Color(0xFFEAF1E9),
-                  hintText: 'Email',
-                  hintStyle: TextStyle(color: Color(0xFF5C8E57), fontSize: 16),
-                  contentPadding: EdgeInsets.all(16),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(8),
-                    borderSide: BorderSide.none,
-                  ),
-                  enabledBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(8),
-                    borderSide: BorderSide.none,
-                  ),
-                  focusedBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(8),
-                    borderSide: BorderSide.none,
-                  ),
-                ),
-                validator: (value) {
-                  if (value == null || value.isEmpty) {
-                    return 'Please enter your email address';
-                  }
-                  if (!RegExp(r'^[^@]+@[^@]+\.[^@]+').hasMatch(value)) {
-                    return 'Please enter a valid email address';
-                  }
-                  return null;
-                },
-                style: TextStyle(color: Color(0xFF101910), fontSize: 16),
-              ),
-            ),
-          ],
+      appBar: AppBar(
+        title: const Text('Reset Password'),
+        leading: IconButton(
+          icon: const Icon(Icons.arrow_back_ios_new),
+          tooltip: 'Back',
+          onPressed: () => Navigator.of(context).pop(),
         ),
       ),
-
-      // Bottom Section
-      bottomNavigationBar: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          // Reset Button
-          Container(
-            padding: EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-            child: ElevatedButton(
-              onPressed: _isLoading ? null : _submit,
-              style: ElevatedButton.styleFrom(
-                backgroundColor: Color(0xFF298321),
-                foregroundColor: Color(0xFFF9FBF9),
-                minimumSize: Size(double.infinity, 48),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(8),
+      body: SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(20),
+          child: Form(
+            key: _formKey,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  'Forgot your password?',
+                  style: theme.textTheme.headlineSmall?.copyWith(
+                    fontWeight: FontWeight.bold,
+                  ),
                 ),
-                padding: EdgeInsets.symmetric(horizontal: 20, vertical: 12),
-              ),
-              child: _isLoading
-                  ? CircularProgressIndicator(backgroundColor: Colors.white,)
-                  : Text(
-                      'Send Reset Link',
+                const SizedBox(height: 8),
+                Text(
+                  'Enter the email address linked to your account and we will send you a password reset link.',
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    color: colors.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 24),
+
+                TextFormField(
+                  controller: _emailController,
+                  keyboardType: TextInputType.emailAddress,
+                  textInputAction: TextInputAction.done,
+                  onFieldSubmitted: (_) => _submit(),
+                  decoration: const InputDecoration(
+                    labelText: 'Email Address',
+                    hintText: 'you@example.com',
+                    prefixIcon: Icon(Icons.email_outlined),
+                  ),
+                  validator: (value) {
+                    final trimmed = value?.trim() ?? '';
+                    if (trimmed.isEmpty) {
+                      return 'Please enter your email address';
+                    }
+                    if (!RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$').hasMatch(trimmed)) {
+                      return 'Please enter a valid email address';
+                    }
+                    return null;
+                  },
+                ),
+                const SizedBox(height: 24),
+
+                SizedBox(
+                  height: 50,
+                  child: FilledButton(
+                    onPressed: _isLoading ? null : _submit,
+                    child: _isLoading
+                        ? const SizedBox(
+                            width: 22,
+                            height: 22,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2.5,
+                              color: Colors.white,
+                            ),
+                          )
+                        : const Text(
+                            'Send Reset Link',
+                            style: TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                  ),
+                ),
+
+                if (_message.isNotEmpty) ...[
+                  const SizedBox(height: 20),
+                  Container(
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: Colors.green.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Text(
+                      _message,
                       style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.bold,
+                        color: Colors.green.shade800,
+                        fontWeight: FontWeight.w500,
                       ),
                     ),
+                  ),
+                ],
+                if (_errorMessage.isNotEmpty) ...[
+                  const SizedBox(height: 20),
+                  Container(
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: colors.errorContainer,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Text(
+                      _errorMessage,
+                      style: TextStyle(
+                        color: colors.onErrorContainer,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                ],
+              ],
             ),
           ),
-
-          const SizedBox(height: 20),
-
-          // --- Message Display ---
-          if (_message.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 10),
-              child: Text(
-                _message,
-                style: const TextStyle(
-                  color: Colors.green,
-                  fontWeight: FontWeight.w500,
-                ),
-                textAlign: TextAlign.center,
-              ),
-            ),
-          if (_errorMessage.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 10),
-              child: Text(
-                _errorMessage,
-                style: const TextStyle(
-                  color: Colors.red,
-                  fontWeight: FontWeight.w500,
-                ),
-                textAlign: TextAlign.center,
-              ),
-            ),
-
-          // Spacer containers (replacing the SVG images)
-          Container(
-            height: 0, // No actual content as in the original design
-          ),
-        ],
+        ),
       ),
     );
   }

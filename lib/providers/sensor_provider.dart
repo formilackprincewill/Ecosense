@@ -1,297 +1,305 @@
 // lib/providers/sensor_provider.dart
+import 'dart:async';
 import 'dart:convert';
 
-import 'package:flutter/foundation.dart'; // For ChangeNotifier
-import '../services/sensor_manager.dart';
-import '../models/sensor_readings.dart';
+import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
-import 'package:connectivity_plus/connectivity_plus.dart'; // Add this import
-import 'package:shared_preferences/shared_preferences.dart'; // Add this import
+import '../models/sensor_readings.dart';
+import '../services/sensor_manager.dart';
 
 class SensorProvider with ChangeNotifier {
   final SensorManager _sensorManager = SensorManager();
+  final SupabaseClient _supabase = Supabase.instance.client;
 
   static const String _cachedDataKey = 'offline_sensor_data_queue';
 
+  StreamSubscription<List<ConnectivityResult>>? _connectivitySub;
+  bool _isSyncing = false;
+  int _pendingQueueCount = 0;
+
   SensorReadings get currentReadings => _sensorManager.currentReadings;
+  SensorReadings get aggregatedReadings => _sensorManager.aggregatedReadings;
   bool get isCapturing => _sensorManager.isCapturing;
+  Duration get captureDuration => _sensorManager.captureDuration;
+  int get totalSampleCount => _sensorManager.totalSampleCount;
+  bool get barometerAvailable => _sensorManager.barometerAvailable;
+  bool get lightSensorAvailable => _sensorManager.lightSensorAvailable;
+  bool get microphoneAvailable => _sensorManager.microphoneAvailable;
+  bool get permissionPermanentlyDenied =>
+      _sensorManager.permissionPermanentlyDenied;
+  String get locationErrorMessage => _sensorManager.locationErrorMessage;
+  String get microphoneErrorMessage => _sensorManager.microphoneErrorMessage;
+
+  int get pendingQueueCount => _pendingQueueCount;
+  bool get isSyncing => _isSyncing;
 
   SensorProvider() {
-    // Listen to updates from the SensorManager
-    _sensorManager.onReadingsUpdated = () {
-      // When SensorManager updates readings, notify listeners of this provider
-      notifyListeners();
-    };
+    _sensorManager.onReadingsUpdated = notifyListeners;
+    _initOfflineSync();
   }
-  final _supabase = Supabase.instance.client;
 
-  Future<void> startCapturing() async {
-    await _sensorManager.startCapturing();
-    // notifyListeners is called by _sensorManager.onReadingsUpdated
+  Future<void> _initOfflineSync() async {
+    await _refreshPendingQueueCount();
+
+    // Auto-sync queued offline readings on startup if online
+    try {
+      final status = await Connectivity().checkConnectivity();
+      if (!status.contains(ConnectivityResult.none) && _pendingQueueCount > 0) {
+        unawaited(syncPendingQueue());
+      }
+    } catch (_) {}
+
+    // Automatically sync whenever connectivity is restored
+    _connectivitySub = Connectivity().onConnectivityChanged.listen((results) {
+      if (!results.contains(ConnectivityResult.none) && _pendingQueueCount > 0) {
+        unawaited(syncPendingQueue());
+      }
+    });
+  }
+
+  Future<bool> startCapturing() async {
+    final started = await _sensorManager.startCapturing();
+    notifyListeners();
+    return started;
   }
 
   Future<void> stopCapturing() async {
     await _sensorManager.stopCapturing();
-    notifyListeners(); // Ensure UI knows capturing has stopped
+    notifyListeners();
+  }
+
+  void resetSession() {
+    _sensorManager.resetSession();
+    notifyListeners();
   }
 
   @override
   void dispose() {
+    _connectivitySub?.cancel();
     _sensorManager.dispose();
     super.dispose();
   }
 
-  /// Returns a map indicating success/failure.
-  Future<Map<String, dynamic>> submitDataAndAwardPoints({
-    required String userId, // The Firebase User ID
-    required double latitude,
-    required double longitude,
-    // Use types that match your SensorReadings model and API expectations
-    // Based on EcoSense_API_Documentation.pdf, these should be numbers
-    double? pressure, // AQI or proxy value (integer)
-    double? noiseLevel, // dB (double)
-    int? lightIntensity, // lux (integer)
-    required DateTime timestamp,
-  }) async {
-    if (kDebugMode) {
-      print(
-      'DEBUG SensorProvider.submitDataAndAwardPoints: Method called.',
-    );
-    } // <-- ADD THIS
-    if (kDebugMode) {
-      print(
-      'DEBUG SensorProvider.submitDataAndAwardPoints: Parameters - userId=$userId, lat=$latitude, lng=$longitude, aqi=$pressure, noise=$noiseLevel, light=$lightIntensity, ts=$timestamp',
-    );
-    }
-    // --- 1. Check Network Connectivity ---
-    var connectivityResult = await (Connectivity().checkConnectivity());
-
-    if (connectivityResult.contains(ConnectivityResult.none)) {
-      //connectivityResult == ConnectivityResult.none
-      // --- OFFLINE MODE ---
-      bool cached = await _cacheDataLocally({
-        'userId': userId,
-        'latitude': latitude,
-        'longitude': longitude,
-        'pressure': pressure,
-        'noiseLevel': noiseLevel,
-        'lightIntensity': lightIntensity,
-        'timestamp': timestamp
-            .toUtc()
-            .toIso8601String(), // Store as ISO string for consistency
-      });
-
-      if (cached) {
-        return {
-          'success': true,
-          'message': 'Data cached locally. Will be submitted when online.',
-          'wasCached': true, // Indicate it was cached, not submitted
-        };
-      } else {
-        return {'success': false, 'error': 'Failed to cache data locally.'};
+  Future<void> _refreshPendingQueueCount() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final list = prefs.getStringList(_cachedDataKey) ?? const [];
+      if (_pendingQueueCount != list.length) {
+        _pendingQueueCount = list.length;
+        notifyListeners();
       }
-    } else {
-      // --- ONLINE MODE ---
-      final result = await _submitDataOnline(
-        userId: userId,
-        latitude: latitude,
-        longitude: longitude,
-        pressure: pressure,
-        noiseLevel: noiseLevel,
-        lightIntensity: lightIntensity,
-        timestamp: timestamp,
-      );
-
-      // If online submission was successful, also check and submit any cached data
-      if (result['success'] == true) {
-        // Use unawaited or run in the background to avoid blocking the UI thread
-        // for the sync process. The sync itself can be fire-and-forget.
-        // Alternatively, await it if you want to ensure it completes before returning.
-        // For now, we'll fire it off.
-        _attemptSubmitCachedData(); // Attempt to sync cached data in the background
-      }
-
-      return result;
-    }
+    } catch (_) {}
   }
 
-  /// Submits data to Firestore when online.
-  /// This encapsulates the core logic you already had for online submission.
-  Future<Map<String, dynamic>> _submitDataOnline({
+  /// Submits averaged environmental readings to Supabase (or caches locally if offline).
+  /// Points (+10) are awarded atomically via the database trigger `trg_award_points_on_insert`.
+  Future<Map<String, dynamic>> submitDataAndAwardPoints({
     required String userId,
+    String? submittedByName,
     required double latitude,
     required double longitude,
+    double? altitude,
+    double? gpsAccuracy,
     double? pressure,
     double? noiseLevel,
     int? lightIntensity,
+    int sampleCount = 1,
     required DateTime timestamp,
   }) async {
-    try {
-      // --- 1. Prepare data point for Supabase ---
-      final dataPoint = {
-        'author_id': userId,
-        'latitude': latitude,
-        'longitude': longitude,
-        'pressure': pressure,
-        'noise_level': noiseLevel,
-        'light_intensity': lightIntensity,
-        'timestamp': timestamp.toIso8601String(), 
-        // created_at or submittedAt should be handled by default NOW() in DB
-      };
+    final payload = <String, dynamic>{
+      'userId': userId,
+      'submittedByName': submittedByName ?? 'Anonymous',
+      'latitude': latitude,
+      'longitude': longitude,
+      'altitude': altitude,
+      'gpsAccuracy': gpsAccuracy,
+      'pressure': pressure,
+      'noiseLevel': noiseLevel,
+      'lightIntensity': lightIntensity,
+      'sampleCount': sampleCount,
+      'timestamp': timestamp.toUtc().toIso8601String(),
+    };
 
-      // --- 2. Add document to 'data_points' table in Supabase ---
-      final response = await _supabase
-          .from('data_points')
-          .insert(dataPoint)
-          .select()
-          .single();
-
-      // --- 3. Award Points to the User ---
-      // Supabase atomicity can be done with RPC. Without it, we fetch and increment explicitly.
-      try {
-        final userResult = await _supabase
-            .from('users')
-            .select('points')
-            .eq('id', userId)
-            .maybeSingle();
-
-        if (userResult != null) {
-          int currentPoints = userResult['points'] ?? 0;
-          await _supabase
-              .from('users')
-              .update({'points': currentPoints + 10})
-              .eq('id', userId);
-        }
-
+    final connectivityResult = await Connectivity().checkConnectivity();
+    if (connectivityResult.contains(ConnectivityResult.none)) {
+      final cached = await _cacheDataLocally(payload);
+      if (cached) {
         return {
           'success': true,
-          'message': 'Data submitted successfully! 10 points awarded!',
-          'data_id': response['id'],
-        };
-      } catch (pointsError) {
-        return {
-          'success': true, 
-          'message': 'Data submitted, but there was an issue awarding points. Please refresh your profile.',
-          'data_id': response['id'],
-          'pointsError': pointsError.toString(),
+          'message':
+              'Saved offline. Your reading will sync automatically when back online.',
+          'wasCached': true,
         };
       }
-    } catch (e) {
+      return {'success': false, 'error': 'Failed to cache data locally.'};
+    }
+
+    final result = await _submitDataOnline(payload);
+    if (result['success'] == true) {
+      unawaited(syncPendingQueue());
+      return result;
+    }
+
+    // If online upload failed due to transient network error, cache it safely!
+    final cached = await _cacheDataLocally(payload);
+    if (cached) {
       return {
-        'success': false,
-        'error': 'An unexpected error occurred during data submission: $e',
+        'success': true,
+        'message':
+            'Network issue detected — reading saved to offline queue and will retry automatically.',
+        'wasCached': true,
       };
+    }
+    return result;
+  }
+
+  Future<Map<String, dynamic>> _submitDataOnline(
+    Map<String, dynamic> payload,
+  ) async {
+    final fullRow = <String, dynamic>{
+      'author_id': payload['userId'],
+      'submitted_by_name': payload['submittedByName'] ?? 'Anonymous',
+      'latitude': payload['latitude'],
+      'longitude': payload['longitude'],
+      'altitude': payload['altitude'],
+      'gps_accuracy': payload['gpsAccuracy'],
+      'pressure': payload['pressure'],
+      'noise_level': payload['noiseLevel'],
+      'light_intensity': payload['lightIntensity'],
+      'sample_count': payload['sampleCount'] ?? 1,
+      'timestamp': payload['timestamp'],
+    };
+
+    try {
+      final response = await _supabase
+          .from('data_points')
+          .insert(fullRow)
+          .select('id')
+          .single();
+
+      return {
+        'success': true,
+        'message': 'Reading submitted! +10 EcoPoints awarded.',
+        'data_id': response['id'],
+      };
+    } on PostgrestException catch (e) {
+      // Backward compatibility if optional columns haven't been migrated yet
+      if (e.code == '42703' || e.message.contains('column')) {
+        try {
+          final minimalRow = <String, dynamic>{
+            'author_id': payload['userId'],
+            'latitude': payload['latitude'],
+            'longitude': payload['longitude'],
+            'pressure': payload['pressure'],
+            'noise_level': payload['noiseLevel'],
+            'light_intensity': payload['lightIntensity'],
+            'timestamp': payload['timestamp'],
+          };
+          final response = await _supabase
+              .from('data_points')
+              .insert(minimalRow)
+              .select('id')
+              .single();
+          return {
+            'success': true,
+            'message': 'Reading submitted successfully!',
+            'data_id': response['id'],
+          };
+        } catch (fallbackErr) {
+          return {
+            'success': false,
+            'error': 'Submission failed: $fallbackErr',
+          };
+        }
+      }
+      return {'success': false, 'error': e.message};
+    } catch (e) {
+      return {'success': false, 'error': 'Submission failed: $e'};
     }
   }
 
-  /// Caches data locally using shared_preferences when offline.
-  ///
-  /// [dataToCache] A map containing the data point details to be cached.
-  /// Returns true if caching was successful, false otherwise.
   Future<bool> _cacheDataLocally(Map<String, dynamic> dataToCache) async {
     try {
-      SharedPreferences prefs = await SharedPreferences.getInstance();
-      // Retrieve existing cached list (stored as JSON strings)
-      List<String>? cachedListJson = prefs.getStringList(_cachedDataKey) ?? [];
-      // Convert JSON strings back to Maps
-      List<Map<String, dynamic>> cachedList = cachedListJson
-          .map((item) => jsonDecode(item) as Map<String, dynamic>)
-          .toList();
-
-      // Add the new data point to the list
-      cachedList.add(dataToCache);
-
-      // Convert the updated list back to JSON strings
-      List<String> updatedListJson = cachedList
-          .map((item) => jsonEncode(item))
-          .toList();
-
-      // Save the updated list back to SharedPreferences
-      bool success = await prefs.setStringList(_cachedDataKey, updatedListJson);
-      if (success) {
-      } else {}
-      return success;
-    } catch (e) {
+      final prefs = await SharedPreferences.getInstance();
+      final cachedListJson =
+          List<String>.from(prefs.getStringList(_cachedDataKey) ?? const []);
+      cachedListJson.add(jsonEncode(dataToCache));
+      final ok = await prefs.setStringList(_cachedDataKey, cachedListJson);
+      if (ok) {
+        _pendingQueueCount = cachedListJson.length;
+        notifyListeners();
+      }
+      return ok;
+    } catch (_) {
       return false;
     }
   }
 
-  /// Attempts to submit all cached data points when connectivity is restored.
-  /// This method iterates through the cached list, submits each item online,
-  /// and removes successfully submitted items from the cache.
-  Future<void> _attemptSubmitCachedData() async {
-    try {
-      SharedPreferences prefs = await SharedPreferences.getInstance();
-      List<String>? cachedListJson = prefs.getStringList(_cachedDataKey);
+  /// Syncs all pending offline readings with a concurrency lock to prevent duplicates.
+  /// Returns the number of records successfully uploaded.
+  Future<int> syncPendingQueue() async {
+    if (_isSyncing) return 0;
 
-      // If there's no cached data, nothing to do.
+    final connectivity = await Connectivity().checkConnectivity();
+    if (connectivity.contains(ConnectivityResult.none)) return 0;
+
+    _isSyncing = true;
+    notifyListeners();
+
+    int uploadedCount = 0;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final cachedListJson = prefs.getStringList(_cachedDataKey);
       if (cachedListJson == null || cachedListJson.isEmpty) {
-        return;
+        _pendingQueueCount = 0;
+        return 0;
       }
 
-      // Convert JSON strings back to Maps for processing
-      List<Map<String, dynamic>> cachedList = cachedListJson
-          .map((item) => jsonDecode(item) as Map<String, dynamic>)
-          .toList();
-
-      // Keep track of items that failed to submit and need to stay in the cache
-      List<Map<String, dynamic>> stillFailedItems = [];
-
-      // Iterate through each cached data point
-      for (Map<String, dynamic> cachedData in cachedList) {
-        // Reconstruct parameters from the cached map
-        // Ensure types are correctly cast
-        String userId = cachedData['userId'];
-        double lat = (cachedData['latitude'] as num).toDouble();
-        double lng = (cachedData['longitude'] as num).toDouble();
-        double? pressure = cachedData['pressure'] is double
-            ? cachedData['pressure']
-            : (cachedData['pressure'] as num?)?.toDouble();
-        double? noise = cachedData['noiseLevel'] is double
-            ? cachedData['noiseLevel']
-            : (cachedData['noiseLevel'] as num?)?.toDouble();
-        int? light = cachedData['lightIntensity'] is int
-            ? cachedData['lightIntensity']
-            : (cachedData['lightIntensity'] as num?)?.toInt();
-        // Parse the timestamp string back to DateTime
-        DateTime ts = DateTime.parse(cachedData['timestamp']);
-
-        // Call the online submission method with the reconstructed data
-        final result = await _submitDataOnline(
-          userId: userId,
-          latitude: lat,
-          longitude: lng,
-          pressure: pressure,
-          noiseLevel: noise,
-          lightIntensity: light,
-          timestamp: ts,
-        );
-
-        // Check the result of the submission attempt
-        if (result['success'] != true) {
-          // If submission failed, log it and keep the item for the next sync attempt
-          stillFailedItems.add(cachedData); // Add to list of items to retain
-        } else {
-          // If submission succeeded, log it (it's implicitly removed from the cache)
+      final List<String> remaining = [];
+      for (final itemJson in cachedListJson) {
+        try {
+          final payload = jsonDecode(itemJson) as Map<String, dynamic>;
+          final result = await _submitDataOnline(payload);
+          if (result['success'] == true) {
+            uploadedCount++;
+          } else {
+            remaining.add(itemJson);
+          }
+        } catch (_) {
+          // Drop malformed entry rather than blocking queue forever
         }
       }
 
-      // --- Update Local Cache ---
-      // After processing, update the cache to only contain items that failed.
-      if (stillFailedItems.isEmpty) {
-        // If all items were submitted successfully, clear the entire cache entry
+      if (remaining.isEmpty) {
         await prefs.remove(_cachedDataKey);
       } else {
-        // If some items failed, serialize the `stillFailedItems` list and save it back
-        List<String> updatedListJson = stillFailedItems
-            .map((item) => jsonEncode(item))
-            .toList();
-        await prefs.setStringList(_cachedDataKey, updatedListJson);
+        await prefs.setStringList(_cachedDataKey, remaining);
       }
-    } catch (e) {
-      // Handle any unexpected errors during the sync process
-      // Don't clear the cache on error, as items might succeed on the next attempt
-      // Optionally, show a user-facing error message or notification
+      _pendingQueueCount = remaining.length;
+    } finally {
+      _isSyncing = false;
+      notifyListeners();
     }
+
+    return uploadedCount;
+  }
+
+  /// Pure helper for testing offline queue JSON round-trip serialization.
+  @visibleForTesting
+  static Map<String, dynamic> serializeQueueItem(SensorReadings readings, String userId) {
+    return {
+      'userId': userId,
+      'latitude': readings.latitude,
+      'longitude': readings.longitude,
+      'altitude': readings.altitude,
+      'gpsAccuracy': readings.gpsAccuracy,
+      'pressure': readings.pressure,
+      'noiseLevel': readings.noiseLevel,
+      'lightIntensity': readings.lightIntensity,
+      'sampleCount': readings.sampleCount,
+      'timestamp': readings.timestamp.toUtc().toIso8601String(),
+    };
   }
 }

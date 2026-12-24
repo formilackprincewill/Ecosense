@@ -49,5 +49,22 @@
 		<true/>
 		<key>UIViewControllerBasedStatusBarAppearance</key>
 		<false/>
+		<key>NSLocationWhenInUseUsageDescription</key>
+		<string>EcoSense uses your location to geotag environmental readings and show nearby community measurements on the map.</string>
+		<key>NSMicrophoneUsageDescription</key>
+		<string>EcoSense measures ambient sound pressure levels (dB SPL) without saving or uploading audio recordings.</string>
+		<key>NSMotionUsageDescription</key>
+		<string>EcoSense reads your device barometer to capture atmospheric air pressure (hPa).</string>
+		<key>CFBundleURLTypes</key>
+		<array>
+			<dict>
+				<key>CFBundleTypeRole</key>
+				<string>Editor</string>
+				<key>CFBundleURLSchemes</key>
+				<array>
+					<string>io.supabase.ecosense</string>
+				</array>
+			</dict>
+		</array>
 	</dict>
 </plist>

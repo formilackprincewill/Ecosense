@@ -1,6 +1,5 @@
 // lib/screens/terms_of_service_screen.dart
 import 'package:flutter/material.dart';
-import 'package:intl/intl.dart';
 
 class TermsSectionData {
   final String id;
@@ -56,24 +55,13 @@ class _TermsOfServiceScreenState extends State<TermsOfServiceScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final String formattedDate = DateFormat(
-      'MMMM dd, yyyy',
-    ).format(DateTime.now());
+    const String formattedDate = 'December 2026';
 
     return Scaffold(
-      backgroundColor: const Color(0xFFF9FBF9),
       appBar: AppBar(
-        backgroundColor: Colors.transparent,
-        title: const Text(
-          'Terms of Service',
-          style: TextStyle(
-            fontSize: 18,
-            fontWeight: FontWeight.bold,
-            color: Color(0xFF101910),
-          ),
-        ),
+        title: const Text('Terms of Service'),
         leading: IconButton(
-          icon: const Icon(Icons.arrow_back_ios_new, color: Color(0xFF101910)),
+          icon: const Icon(Icons.arrow_back_ios_new),
           onPressed: () => Navigator.of(context).pop(),
           tooltip: 'Go back',
         ),

@@ -1,12 +1,12 @@
 // lib/screens/data_export_screen.dart
 import 'dart:convert';
 import 'dart:io';
+import 'package:csv/csv.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
-import 'package:supabase_flutter/supabase_flutter.dart';
-import 'package:csv/csv.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 
 class DataExportScreen extends StatefulWidget {
   const DataExportScreen({super.key});
@@ -19,17 +19,15 @@ class _DataExportScreenState extends State<DataExportScreen> {
   final _formKey = GlobalKey<FormState>();
   final _supabase = Supabase.instance.client;
 
-  // Form State Values matching parameters
   String _exportFormat = 'csv';
   DateTime? _startDate;
   DateTime? _endDate;
   final TextEditingController _limitController = TextEditingController();
 
-  // Operational Control Properties
   bool _isExporting = false;
   String? _statusMessage;
   bool _isError = false;
-  final int _maxLimit = 10000;
+  static const int _maxLimit = 10000;
 
   @override
   void dispose() {
@@ -51,8 +49,8 @@ class _DataExportScreenState extends State<DataExportScreen> {
   Future<void> _selectDate(BuildContext context, bool isStartDate) async {
     final DateTime? picked = await showDatePicker(
       context: context,
-      initialDate: DateTime.now(),
-      firstDate: DateTime(2025),
+      initialDate: (isStartDate ? _startDate : _endDate) ?? DateTime.now(),
+      firstDate: DateTime(2020),
       lastDate: DateTime.now().add(const Duration(days: 1)),
     );
     if (picked != null) {
@@ -67,26 +65,35 @@ class _DataExportScreenState extends State<DataExportScreen> {
   }
 
   Future<void> _handleExportExecution() async {
-    if (!_formKey.currentState!.validate()) return;
+    if (!(_formKey.currentState?.validate() ?? false)) return;
+
+    if (_startDate != null &&
+        _endDate != null &&
+        _endDate!.isBefore(_startDate!)) {
+      setState(() {
+        _statusMessage = 'End date must be on or after the start date.';
+        _isError = true;
+      });
+      return;
+    }
 
     setState(() {
       _isExporting = true;
-      _statusMessage = "Connecting to environmental nodes...";
+      _statusMessage = 'Querying environmental records...';
       _isError = false;
     });
 
     try {
-      // 1. Build Query against the target table 'data_points' matching your database logs
-      PostgrestTransformBuilder<PostgrestList>? query;
+      // Properly initialize and chain BOTH optional date bounds on one query
+      dynamic query = _supabase.from('data_points').select();
 
       if (_startDate != null) {
-        query = _supabase
-            .from('data_points')
-            .select()
-            .gte('created_at', _startDate!.toIso8601String());
+        query = query.gte(
+          'timestamp',
+          _startDate!.toUtc().toIso8601String(),
+        );
       }
       if (_endDate != null) {
-        // Extend end date to the final hour string of that chosen calendar day block
         final endWindow = DateTime(
           _endDate!.year,
           _endDate!.month,
@@ -95,82 +102,78 @@ class _DataExportScreenState extends State<DataExportScreen> {
           59,
           59,
         );
-        query = _supabase
-            .from('data_points')
-            .select()
-            .lte('created_at', endWindow.toIso8601String());
-      }
-
-      // Check and apply limits
-      int parsedLimit = _maxLimit;
-      if (_limitController.text.isNotEmpty) {
-        parsedLimit = int.parse(_limitController.text);
-      }
-      query = query?.limit(parsedLimit);
-
-      // Fetch dynamic runtime payload arrays
-      final List<dynamic>? data = await query;
-
-      if (data == null) {
-        throw Exception(
-          "No environmental recordings found matching those date conditions.",
+        query = query.lte(
+          'timestamp',
+          endWindow.toUtc().toIso8601String(),
         );
       }
 
+      int parsedLimit = _maxLimit;
+      if (_limitController.text.trim().isNotEmpty) {
+        parsedLimit = int.parse(_limitController.text.trim());
+      }
+
+      final List<dynamic> data = await query
+          .order('timestamp', ascending: false)
+          .limit(parsedLimit);
+
+      if (data.isEmpty) {
+        throw Exception(
+          'No environmental recordings found matching those filter conditions.',
+        );
+      }
+
+      if (!mounted) return;
       setState(() {
-        _statusMessage = "Processing payload rows (${data.length} records)...";
+        _statusMessage = 'Formatting ${data.length} records...';
       });
 
-      // 2. Format Data Payload
-      String formattedFileStringData;
-      String fileExtension;
+      final String formattedPayload;
+      final String fileExtension;
 
       if (_exportFormat == 'json') {
-        formattedFileStringData = const JsonEncoder.withIndent(
-          '  ',
-        ).convert(data);
+        formattedPayload = const JsonEncoder.withIndent('  ').convert(data);
         fileExtension = 'json';
       } else {
-        // Collect map keys accurately to build columns header lists
-        List<String> headers = (data.first as Map<String, dynamic>).keys
-            .toList();
-        List<List<dynamic>> csvRows = [headers];
-
-        for (var rowMap in data) {
-          csvRows.add(headers.map((h) => rowMap[h]).toList());
-        }
-        formattedFileStringData = const CsvEncoder().convert(csvRows);
+        final firstRow = Map<String, dynamic>.from(data.first as Map);
+        final headers = firstRow.keys.toList();
+        final List<List<dynamic>> csvRows = [
+          headers,
+          ...data.map((row) {
+            final map = Map<String, dynamic>.from(row as Map);
+            return headers.map((h) => map[h]).toList();
+          }),
+        ];
+        formattedPayload = const CsvEncoder().convert(csvRows);
         fileExtension = 'csv';
       }
 
-      // 3. Save Payload and Export to Mobile Share Sheet UI
       final dateStamp = DateFormat('yyyyMMdd_HHmmss').format(DateTime.now());
       final tempDirectory = await getTemporaryDirectory();
       final targetPath =
           '${tempDirectory.path}/ecosense_export_$dateStamp.$fileExtension';
       final fileNode = File(targetPath);
+      await fileNode.writeAsString(formattedPayload);
 
-      await fileNode.writeAsString(formattedFileStringData);
-
+      if (!mounted) return;
       setState(() {
         _isExporting = false;
         _statusMessage =
-            "Export compiled successfully! Initializing device share protocols.";
+            'Exported ${data.length} records to $fileExtension! Opening share sheet.';
         _isError = false;
       });
 
-      // Invoke OS native file dispatcher sheet
-      final fileX = XFile(targetPath);
       await SharePlus.instance.share(
         ShareParams(
-          files: [fileX],
-          text: 'EcoSense Environmental Analysis Export',
+          files: [XFile(targetPath)],
+          text: 'EcoSense Environmental Data Export (${data.length} records)',
         ),
       );
     } catch (error) {
+      if (!mounted) return;
       setState(() {
         _isExporting = false;
-        _statusMessage = error.toString().replaceAll("Exception: ", "");
+        _statusMessage = error.toString().replaceFirst('Exception: ', '');
         _isError = true;
       });
     }
@@ -178,29 +181,20 @@ class _DataExportScreenState extends State<DataExportScreen> {
 
   @override
   Widget build(BuildContext context) {
-
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
     final dateDisplayFormat = DateFormat('yyyy-MM-dd');
 
     return Scaffold(
-      backgroundColor: Color(0xFFF9FBF9),
       appBar: AppBar(
-        backgroundColor: Colors.transparent,
-        elevation: 0,
-        title: const Text(
-          'Export System Metrics',
-          style: TextStyle(
-            fontSize: 18,
-            fontWeight: FontWeight.bold,
-            color: Color(0xFF101910),
-          ),
-        ),
+        title: const Text('Export System Metrics'),
         leading: IconButton(
-          icon: const Icon(Icons.arrow_back_ios_new, color: Color(0xFF101910)),
+          icon: const Icon(Icons.arrow_back_ios_new),
           onPressed: () => Navigator.of(context).pop(),
         ),
       ),
       body: SingleChildScrollView(
-        padding: const EdgeInsets.all(16.0),
+        padding: const EdgeInsets.all(16),
         child: Form(
           key: _formKey,
           child: Column(
@@ -208,54 +202,44 @@ class _DataExportScreenState extends State<DataExportScreen> {
             children: [
               Text(
                 'Export Environmental Data',
-                style: TextStyle(
+                style: theme.textTheme.titleLarge?.copyWith(
                   fontWeight: FontWeight.bold,
-                  color: Color(0xFF101910),
-                  fontSize: 18,
                 ),
               ),
               const SizedBox(height: 6),
               Text(
-                'Download collected environmental data for research or analysis.',
-                style: TextStyle(
-                  color: Color(0xFF101910).withOpacity(0.7),
+                'Download crowdsourced environmental datasets as CSV or JSON for research and analysis.',
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  color: colors.onSurfaceVariant,
                 ),
               ),
-              const SizedBox(height: 24),
+              const SizedBox(height: 20),
 
-              // Parameter Processing Card Box
               Card(
-                color: Color(0xFFF9FBF9),
-                elevation: 2,
                 clipBehavior: Clip.antiAlias,
                 child: Column(
                   children: [
                     Container(
                       width: double.infinity,
-                      padding: const EdgeInsets.all(16.0),
-                      color: Colors
-                          .green[700], // Matches Angular 'bg-success' paradigm
+                      padding: const EdgeInsets.all(14),
+                      color: colors.primary,
                       child: Text(
                         'Export Parameters',
                         style: TextStyle(
-                          color: Colors.white,
+                          color: colors.onPrimary,
                           fontWeight: FontWeight.bold,
-                          fontSize: 16,
+                          fontSize: 15,
                         ),
                       ),
                     ),
                     Padding(
-                      padding: const EdgeInsets.all(16.0),
+                      padding: const EdgeInsets.all(16),
                       child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          // Format Selector Input Element
                           DropdownButtonFormField<String>(
-                            dropdownColor: Color(0xFFF9FBF9),
                             initialValue: _exportFormat,
                             decoration: const InputDecoration(
                               labelText: 'Export Format',
-                              border: OutlineInputBorder(),
                             ),
                             items: const [
                               DropdownMenuItem(
@@ -264,7 +248,7 @@ class _DataExportScreenState extends State<DataExportScreen> {
                               ),
                               DropdownMenuItem(
                                 value: 'json',
-                                child: Text('JSON Object Schema'),
+                                child: Text('JSON (Structured)'),
                               ),
                             ],
                             onChanged: (val) {
@@ -273,62 +257,71 @@ class _DataExportScreenState extends State<DataExportScreen> {
                               }
                             },
                           ),
-                          const SizedBox(height: 20),
+                          const SizedBox(height: 16),
 
-                          // Start Calendar Block UI Element
                           ListTile(
                             shape: RoundedRectangleBorder(
-                              side: BorderSide(color: Color(0xFFCCCCCC)),
-                              borderRadius: BorderRadius.circular(4),
+                              side: BorderSide(color: colors.outlineVariant),
+                              borderRadius: BorderRadius.circular(12),
                             ),
+                            leading: const Icon(Icons.calendar_today_outlined),
                             title: Text(
                               _startDate == null
-                                  ? 'Pick Start Date (Optional)'
-                                  : 'Start Window: ${dateDisplayFormat.format(_startDate!)}',
+                                  ? 'Start Date (Optional)'
+                                  : 'From: ${dateDisplayFormat.format(_startDate!)}',
                             ),
-                            trailing: const Icon(Icons.calendar_today),
+                            trailing: _startDate != null
+                                ? IconButton(
+                                    icon: const Icon(Icons.clear),
+                                    onPressed: () =>
+                                        setState(() => _startDate = null),
+                                  )
+                                : null,
                             onTap: () => _selectDate(context, true),
+                          ),
+                          const SizedBox(height: 12),
+
+                          ListTile(
+                            shape: RoundedRectangleBorder(
+                              side: BorderSide(color: colors.outlineVariant),
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            leading: const Icon(Icons.event_outlined),
+                            title: Text(
+                              _endDate == null
+                                  ? 'End Date (Optional)'
+                                  : 'To: ${dateDisplayFormat.format(_endDate!)}',
+                            ),
+                            trailing: _endDate != null
+                                ? IconButton(
+                                    icon: const Icon(Icons.clear),
+                                    onPressed: () =>
+                                        setState(() => _endDate = null),
+                                  )
+                                : null,
+                            onTap: () => _selectDate(context, false),
                           ),
                           const SizedBox(height: 16),
 
-                          // End Calendar Block UI Element
-                          ListTile(
-                            shape: RoundedRectangleBorder(
-                              side: BorderSide(color: Color(0xFFCCCCCC)),
-                              borderRadius: BorderRadius.circular(4),
-                            ),
-                            title: Text(
-                              _endDate == null
-                                  ? 'Pick End Date (Optional)'
-                                  : 'End Window: ${dateDisplayFormat.format(_endDate!)}',
-                            ),
-                            trailing: const Icon(Icons.calendar_today),
-                            onTap: () => _selectDate(context, false),
-                          ),
-                          const SizedBox(height: 20),
-
-                          // Max Records Limit Field Input Form Block
                           TextFormField(
                             controller: _limitController,
                             keyboardType: TextInputType.number,
-                            decoration: InputDecoration(
-                              labelText: 'Limit (Max Records)',
-                              hintText: 'Defaults to maximum bounds',
-                              helperText:
-                                  'Maximum number of records to pull (up to $_maxLimit).',
-                              border: const OutlineInputBorder(),
+                            decoration: const InputDecoration(
+                              labelText: 'Max Records (Optional)',
+                              hintText: 'Up to $_maxLimit records',
+                              helperText: 'Leave blank to export up to $_maxLimit records.',
                             ),
                             validator: (val) {
-                              if (val == null || val.isEmpty) return null;
-                              final parsed = int.tryParse(val);
+                              if (val == null || val.trim().isEmpty) return null;
+                              final parsed = int.tryParse(val.trim());
                               if (parsed == null) {
-                                return 'Please supply a numerical integer value';
+                                return 'Please enter a valid whole number';
                               }
                               if (parsed < 1) {
-                                return 'Limits must exceed zero records';
+                                return 'Limit must be at least 1';
                               }
                               if (parsed > _maxLimit) {
-                                return 'Max safe runtime block threshold is $_maxLimit records';
+                                return 'Maximum allowed limit is $_maxLimit';
                               }
                               return null;
                             },
@@ -339,74 +332,54 @@ class _DataExportScreenState extends State<DataExportScreen> {
                   ],
                 ),
               ),
-              const SizedBox(height: 24),
+              const SizedBox(height: 20),
 
-              // Trigger Operation Button Array Row Elements
               Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  OutlinedButton(
-                    onPressed: _isExporting ? null : _onReset,
-                    style: OutlinedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 24,
-                        vertical: 16,
-                      ),
+                  Expanded(
+                    child: OutlinedButton(
+                      onPressed: _isExporting ? null : _onReset,
+                      child: const Text('Reset'),
                     ),
-                    child: Text('Reset', style: TextStyle(color: Colors.green[300])),
                   ),
-                  ElevatedButton(
-                    onPressed: _isExporting ? null : _handleExportExecution,
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: Colors.green[700],
-                      foregroundColor: Colors.white,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 32,
-                        vertical: 16,
-                      ),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        if (_isExporting) ...[
-                          const SizedBox(
-                            width: 20,
-                            height: 20,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2.5,
-                              color: Colors.white,
-                            ),
-                          ),
-                          const SizedBox(width: 12),
-                          const Text('Exporting...'),
-                        ] else ...[
-                          const Icon(Icons.file_download),
-                          const SizedBox(width: 8),
-                          const Text('Export Data'),
-                        ],
-                      ],
+                  const SizedBox(width: 12),
+                  Expanded(
+                    flex: 2,
+                    child: FilledButton.icon(
+                      onPressed: _isExporting ? null : _handleExportExecution,
+                      icon: _isExporting
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                              ),
+                            )
+                          : const Icon(Icons.file_download_rounded),
+                      label: Text(_isExporting ? 'Exporting...' : 'Export Data'),
                     ),
                   ),
                 ],
               ),
 
-              // Operational Notification Status Message Blocks
               if (_statusMessage != null) ...[
-                const SizedBox(height: 24),
+                const SizedBox(height: 20),
                 Container(
                   width: double.infinity,
-                  padding: const EdgeInsets.all(16),
+                  padding: const EdgeInsets.all(14),
                   decoration: BoxDecoration(
                     color: _isError
-                        ? Colors.red.withOpacity(0.12)
-                        : Colors.green.withOpacity(0.12),
-                    borderRadius: BorderRadius.circular(8),
-                    // border: BorderSide(color: _isError ? Colors.red : Colors.green),
+                        ? colors.errorContainer
+                        : Colors.green.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(12),
                   ),
                   child: Text(
                     _statusMessage!,
                     style: TextStyle(
-                      color: _isError ? Color(0xFFB00020) : Color(0xFF2E7D32),
+                      color: _isError
+                          ? colors.onErrorContainer
+                          : Colors.green.shade800,
                       fontWeight: FontWeight.w500,
                     ),
                   ),

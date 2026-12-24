@@ -1,69 +1,27 @@
-# Supabase Migration Schema
+# EcoSense Supabase Schema & Analytics RPC Setup
 
-You can copy and paste the following SQL commands directly into the **SQL Editor** on your Supabase dashboard to generate your tables, establish relational constraints, and enforce basic Row Level Security (RLS) identically to how Firebase Rules used to handle them.
+Run the full idempotent migration script in [supabase/migrations/001_ecosense_schema_and_analytics.sql](supabase/migrations/001_ecosense_schema_and_analytics.sql) inside your Supabase **SQL Editor** (or via `supabase db push`).
 
-```sql
--- 1. Create the `users` profile table
--- Links securely to the built-in Supabase `auth.users` authentication identity.
-CREATE TABLE public.users (
-  id UUID REFERENCES auth.users(id) ON DELETE CASCADE PRIMARY KEY,
-  display_name TEXT NOT NULL DEFAULT 'Anonymous',
-  email TEXT NOT NULL,
-  points INTEGER NOT NULL DEFAULT 0,
-  avatar_url TEXT,
-  created_at TIMESTAMPTZ DEFAULT NOW()
-);
+## What This Migration Sets Up
 
--- 2. Create the `data_points` environmental data table
-CREATE TABLE public.data_points (
-  id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
-  author_id UUID REFERENCES public.users(id) ON DELETE CASCADE NOT NULL,
-  submittedByName TEXT DEFAULT 'Unknown',
-  latitude DOUBLE PRECISION NOT NULL,
-  longitude DOUBLE PRECISION NOT NULL,
-  air_quality INTEGER,
-  noise_level DOUBLE PRECISION,
-  light_intensity INTEGER,
-  timestamp TIMESTAMPTZ NOT NULL,
-  created_at TIMESTAMPTZ DEFAULT NOW()
-);
+1. **Standardized Tables (`public.users`, `public.data_points`)**
+   - Standardizes all environmental metrics on **Air Pressure (`pressure` in hPa)**, **Noise Level (`noise_level` in dB SPL)**, and **Light Intensity (`light_intensity` in lux)**, plus `altitude`, `gps_accuracy`, `sample_count`, and `submitted_by_name`.
+   - Automatically migrates legacy `air_quality` or `"submittedByName"` columns if present.
+   - Adds range `CHECK` constraints (`latitude`, `longitude`, `pressure`, `noise_level`, `light_intensity`, `points`) to protect dataset integrity.
 
--- 3. Row Level Security (RLS) Implementation
--- Enable RLS to block unauthorized data scraping or spoofing.
-ALTER TABLE public.users ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.data_points ENABLE ROW LEVEL SECURITY;
+2. **Indexes**
+   - `data_points_author_id_timestamp_idx` (foreign-key & user contribution history)
+   - `data_points_timestamp_idx` & `data_points_created_at_idx` (global feed & exports)
+   - `data_points_lat_lng_idx` (geospatial filtering)
+   - `users_points_idx` (leaderboard ranking)
 
--- Allow users to read all profiles (required for leaderboards or displaying "submittedByName")
-CREATE POLICY "Profiles are viewable by everyone" ON public.users FOR SELECT USING (true);
+3. **Hardened Row Level Security (RLS)**
+   - Uses `(SELECT auth.uid())` for optimal query planning and explicit `TO anon, authenticated` clauses.
+   - Prevents client-side point tampering via `trg_prevent_direct_points_update`.
+   - Awards `+10` points atomically server-side via `trg_award_points_on_insert` whenever a new reading is inserted.
+   - Auto-fills `submitted_by_name` from `public.users.display_name` on insert.
 
--- Allow users to update ONLY their own profile data
-CREATE POLICY "Users can edit their own profile" ON public.users FOR UPDATE USING (auth.uid() = id);
-
--- Allow everyone (or filter if required) to view submitted environmental data points
-CREATE POLICY "Data points are viewable by everyone" ON public.data_points FOR SELECT USING (true);
-
--- Allow logged-in users to insert a data point under their own author_id
-CREATE POLICY "Logged-in users can insert data points." ON public.data_points FOR INSERT WITH CHECK (auth.uid() = author_id);
-```
-
-### Important Automation Trigger (Optional but Recommended)
-In Supabase, `auth.users` is generated automatically when someone signs up. However, you need a way to insert a parallel row into your `public.users` table so your app can actually fetch their custom `points` or `display_name` via API.
-
-Paste this into the SQL Editor to automatically create a user profile *whenever* a new account is registered:
-
-```sql
--- Trigger Function
-CREATE OR REPLACE FUNCTION public.handle_new_user()
-RETURNS trigger AS $$
-BEGIN
-  INSERT INTO public.users (id, email, display_name)
-  VALUES (new.id, new.email, split_part(new.email, '@', 1));
-  RETURN new;
-END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
-
--- Trigger execution
-CREATE TRIGGER on_auth_user_created
-  AFTER INSERT ON auth.users
-  FOR EACH ROW EXECUTE PROCEDURE public.handle_new_user();
-```
+4. **Server-Side Analytics & Geospatial RPC Functions**
+   - `public.get_sensor_insights(p_days INTEGER DEFAULT 30)`: Computes summary stats (`avg`/`min`/`max`), OLS linear regression forecasts (`REGR_SLOPE` / `REGR_INTERCEPT`), daily time-series buckets for charts, and spatial grid clusters.
+   - `public.get_data_points_in_radius(p_lat, p_lng, p_radius_km, p_start, p_end, p_limit)`: Accurate Haversine radius + date-window map filtering.
+   - `public.get_user_stats(p_user_id UUID)`: Returns the user's live leaderboard rank, total users, and exact total contribution count (not capped at 50).
